@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -9,8 +10,11 @@ from app.chunker import build_chunks
 from app.config import ensure_directories, settings
 from app.document_manifest import DocumentManifest
 from app.openrouter_client import OpenRouterClient
-from app.pdf_loader import list_pdf_files, load_documents
-from app.retriever import RetrievedChunk, TfidfRetriever
+from app.pdf_loader import list_pdf_files, load_documents_with_report
+from app.retriever import INDEX_SCHEMA_VERSION, RetrievedChunk, TfidfRetriever
+
+
+logger = logging.getLogger("rag_service")
 
 
 class RAGService:
@@ -47,7 +51,8 @@ class RAGService:
     def _current_manifest(self) -> dict[str, Any]:
         doc_manifest = DocumentManifest().fingerprint()
         return {
-            "version": "1.1.0",
+            "version": "1.3.0-content-dedup",
+            "index_schema_version": INDEX_SCHEMA_VERSION,
             "chunk_size": settings.chunk_size,
             "chunk_overlap": settings.chunk_overlap,
             "tfidf_max_features": settings.tfidf_max_features,
@@ -83,7 +88,8 @@ class RAGService:
     # ==========================================================
 
     def build_index(self, force_extract: bool = False) -> dict:
-        documents = load_documents(force_extract=force_extract)
+        load_result = load_documents_with_report(force_extract=force_extract)
+        documents = load_result.documents
         chunks = build_chunks(
             documents,
             chunk_size=settings.chunk_size,
@@ -101,13 +107,26 @@ class RAGService:
         self._write_index_manifest()
 
         return {
+            "total_pdf_files": load_result.total_pdf_files,
             "total_documents": len(documents),
+            "duplicate_documents_skipped": len(load_result.duplicate_files),
+            "duplicate_files": load_result.duplicate_files,
+            "low_text_files": load_result.low_text_files,
             "total_chunks": len(chunks),
             "index_file": str(settings.index_file.relative_to(settings.project_root)),
             "index_manifest_file": str(settings.index_manifest_file.relative_to(settings.project_root)),
         }
 
     def load_or_build_index(self) -> None:
+        if (
+            settings.index_file.exists()
+            and not settings.auto_rebuild_index
+            and self._saved_manifest() != self._current_manifest()
+        ):
+            logger.warning(
+                "RAG index manifest berbeda dengan PDF/config saat ini, tetapi AUTO_REBUILD_INDEX=false. "
+                "Index lama tetap dimuat; jalankan python build_index.py setelah perubahan dokumen atau chunk config."
+            )
         if self._index_is_fresh():
             self.retriever = TfidfRetriever.load(settings.index_file)
         else:
@@ -132,7 +151,7 @@ class RAGService:
             rerank_info = f" | Rerank {item.rerank_score:.4f}" if item.rerank_score is not None else ""
 
             header = (
-                f"[Sumber {index + 1}: {title} | File {item.source} | "
+                f"[S{index + 1}: {title} | File {item.source} | "
                 f"Chunk {item.chunk_id}{page_info}{section_info} | "
                 f"Score {item.score:.4f}{rerank_info} | "
                 f"DocType {doc_type} | Authority {authority} | Crop {crop} | Stage {stage}]"
@@ -172,9 +191,11 @@ class RAGService:
             }
 
         selected_context = self._format_context(retrieved)
-        client = OpenRouterClient()
 
         try:
+            # Dibuat di dalam try: API key kosong/openai belum terpasang harus
+            # tampil sebagai pesan di CLI, bukan crash.
+            client = OpenRouterClient()
             answer = client.generate_answer(
                 question=question,
                 selected_context=selected_context,

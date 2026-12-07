@@ -1,0 +1,172 @@
+{
+  "description": "Set uji PADI held-out. Ditulis sebelum penyesuaian retriever khusus padi dan TIDAK boleh dipakai untuk menyusun kamus istilah/tuning. Format sama dengan retrieval_eval.json.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "ho_penggerek_batang",
+      "crop": "padi",
+      "question": "malai padi putih dan hampa, batangnya ada ulat di dalam",
+      "must": [
+        "penggerek batang|beluk|sundep"
+      ]
+    },
+    {
+      "id": "ho_hawar_daun",
+      "crop": "padi",
+      "question": "tepi daun padi mengering kuning keabuan dari ujung, penyakit kresek",
+      "must": [
+        "hawar daun|kresek|xanthomonas"
+      ]
+    },
+    {
+      "id": "ho_umur_bibit",
+      "crop": "padi",
+      "question": "bibit padi sebaiknya dipindah ke sawah umur berapa hari",
+      "must": [
+        "bibit",
+        "\\d+ ?(-|sampai|s/d) ?\\d* ?(hari|HSS)|umur bibit"
+      ]
+    },
+    {
+      "id": "ho_persemaian",
+      "crop": "padi",
+      "question": "bagaimana membuat tempat semai benih padi sebelum tanam",
+      "must": [
+        "persemaian|pesemaian|semai"
+      ]
+    },
+    {
+      "id": "ho_kebutuhan_benih",
+      "crop": "padi",
+      "question": "butuh berapa kilo benih padi untuk satu hektar sawah",
+      "must": [
+        "benih",
+        "kg"
+      ]
+    },
+    {
+      "id": "ho_olah_tanah",
+      "crop": "padi",
+      "question": "cara membajak dan meratakan tanah sawah sebelum tanam",
+      "must": [
+        "pengolahan tanah|olah tanah|bajak|garu|pelumpuran"
+      ]
+    },
+    {
+      "id": "ho_gulma",
+      "crop": "padi",
+      "question": "rumput liar di sawah gimana cara membersihkannya",
+      "must": [
+        "gulma|penyiangan|herbisida|landak"
+      ]
+    },
+    {
+      "id": "ho_kadar_air_gabah",
+      "crop": "padi",
+      "question": "gabah harus dijemur sampai kering berapa persen supaya awet disimpan",
+      "must": [
+        "kadar air",
+        "\\d+ ?%|persen"
+      ]
+    },
+    {
+      "id": "ho_perontokan",
+      "crop": "padi",
+      "question": "setelah dipotong padi dirontokkan pakai alat apa",
+      "must": [
+        "perontok|thresher|rontok"
+      ]
+    },
+    {
+      "id": "ho_tadah_hujan",
+      "crop": "padi",
+      "question": "menanam padi di sawah yang hanya mengandalkan air hujan",
+      "must": [
+        "tadah hujan"
+      ]
+    },
+    {
+      "id": "ho_lahan_kering",
+      "crop": "padi",
+      "question": "padi gogo ditanam di ladang tanpa genangan",
+      "must": [
+        "gogo|lahan kering"
+      ]
+    },
+    {
+      "id": "ho_pupuk_organik",
+      "crop": "padi",
+      "question": "pakai pupuk kandang atau kompos untuk sawah berapa banyak",
+      "must": [
+        "pupuk (kandang|organik)|kompos|bahan organik",
+        "t(on)?/ ?ha|ton|kg"
+      ]
+    },
+    {
+      "id": "ho_uji_tanah_puts",
+      "crop": "padi",
+      "question": "alat untuk tes kesuburan tanah sawah sendiri di lapangan",
+      "must": [
+        "PUTS|perangkat uji tanah"
+      ]
+    },
+    {
+      "id": "ho_walang_sangit",
+      "crop": "padi",
+      "question": "bulir padi hampa karena dihisap serangga berbau busuk",
+      "must": [
+        "walang sangit|leptocorisa"
+      ]
+    },
+    {
+      "id": "ho_ptt",
+      "crop": "padi",
+      "question": "apa itu pendekatan pengelolaan tanaman terpadu untuk padi",
+      "must": [
+        "pengelolaan tanaman terpadu|\\bPTT\\b"
+      ]
+    },
+    {
+      "id": "ho_inpari_hasil",
+      "crop": "padi",
+      "question": "potensi hasil varietas unggul baru padi berapa ton per hektar",
+      "must": [
+        "potensi hasil|rata-rata hasil",
+        "t/ha|ton"
+      ]
+    },
+    {
+      "id": "ho_pupuk_susulan",
+      "crop": "padi",
+      "question": "pemupukan kedua padi dilakukan kapan setelah tanam",
+      "must": [
+        "HST|hari setelah tanam|minggu setelah tanam|MST"
+      ]
+    },
+    {
+      "id": "ho_kekeringan",
+      "crop": "padi",
+      "question": "sawah kekurangan air saat padi mulai bunting apa akibatnya",
+      "must": [
+        "kekeringan|cekaman air|kekurangan air|stres air"
+      ]
+    },
+    {
+      "id": "ho_penyimpanan",
+      "crop": "padi",
+      "question": "cara menyimpan gabah supaya tidak rusak dimakan kutu",
+      "must": [
+        "penyimpanan|gudang|disimpan"
+      ]
+    },
+    {
+      "id": "ho_jarak_tegel",
+      "crop": "padi",
+      "question": "tanam padi jarak 25 kali 25 cm itu sistem apa",
+      "must": [
+        "tegel|jarak tanam",
+        "25"
+      ]
+    }
+  ]
+}

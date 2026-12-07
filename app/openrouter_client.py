@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import threading
 from typing import Any
 
 try:
@@ -7,7 +9,9 @@ try:
 except ImportError:  # pragma: no cover - depends on deployment environment
     OpenAI = None
 
-from app.config import settings
+from app.config import is_invalid_api_key, settings
+
+logger = logging.getLogger("openrouter_client")
 
 
 AGRICULTURE_AGENT_POLICY = """
@@ -27,6 +31,41 @@ def _with_agriculture_policy(system_prompt: str) -> str:
     return f"{AGRICULTURE_AGENT_POLICY}\n\nATURAN TUGAS KHUSUS:\n{system_prompt}"
 
 
+_shared_clients: dict[tuple[Any, ...], Any] = {}
+_shared_clients_lock = threading.Lock()
+
+
+def _shared_openai_client() -> Any:
+    """Reuse one HTTP client per config instead of opening a new pool per request.
+
+    Wrapper ini dipanggil per telemetry/chat. Membuat ``OpenAI(...)`` baru setiap
+    kali berarti koneksi TLS baru dan pool httpx yang tidak pernah ditutup.
+    """
+    key = (
+        settings.openrouter_base_url,
+        settings.openrouter_api_key,
+        settings.openrouter_timeout_seconds,
+        settings.openrouter_max_retries,
+        settings.site_url,
+        settings.site_name,
+    )
+    with _shared_clients_lock:
+        client = _shared_clients.get(key)
+        if client is None:
+            client = OpenAI(
+                base_url=settings.openrouter_base_url,
+                api_key=settings.openrouter_api_key,
+                timeout=settings.openrouter_timeout_seconds,
+                max_retries=max(0, settings.openrouter_max_retries),
+                default_headers={
+                    "HTTP-Referer": settings.site_url,
+                    "X-Title": settings.site_name,
+                },
+            )
+            _shared_clients[key] = client
+        return client
+
+
 class OpenRouterClient:
     """Small wrapper around OpenRouter's OpenAI-compatible API."""
 
@@ -37,21 +76,13 @@ class OpenRouterClient:
                 "Sistem tetap dapat memakai fallback rule engine bila error ini tertangkap di MQTT processor."
             )
 
-        if not settings.openrouter_api_key:
+        if is_invalid_api_key(settings.openrouter_api_key):
             raise ValueError(
-                "OPENROUTER_API_KEY belum diisi. "
+                "OPENROUTER_API_KEY belum diisi atau masih placeholder. "
                 "Buat file .env dari .env.example, lalu isi API key kamu."
             )
 
-        self.client = OpenAI(
-            base_url=settings.openrouter_base_url,
-            api_key=settings.openrouter_api_key,
-            timeout=settings.openrouter_timeout_seconds,
-            default_headers={
-                "HTTP-Referer": settings.site_url,
-                "X-Title": settings.site_name,
-            },
-        )
+        self.client = _shared_openai_client()
 
     def generate_answer(
         self,
@@ -63,7 +94,15 @@ class OpenRouterClient:
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         enforce_agriculture_scope: bool = True,
+        use_json_mode: bool = False,
     ) -> str:
+        """Generate an answer from OpenRouter.
+
+        JSON mode is opt-in per call: pass ``response_format`` explicitly, or
+        ``use_json_mode=True`` to apply OPENROUTER_JSON_MODE. Free-text callers
+        (CLI via RAGService.ask) therefore get plain answers even when
+        OPENROUTER_JSON_MODE=true is set for the MQTT worker.
+        """
         default_system_prompt = """
 Anda adalah asisten RAG pertanian untuk menjawab pertanyaan berdasarkan dokumen PDF.
 Jawab hanya berdasarkan konteks yang diberikan.
@@ -97,13 +136,24 @@ JAWABAN:
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
 
-        # JSON mode optional. Tidak semua model OpenRouter mendukung ini, jadi caller
-        # boleh mematikan lewat OPENROUTER_JSON_MODE=false.
+        # JSON mode opsional dan hanya untuk caller yang memintanya. Tidak semua
+        # model OpenRouter mendukung ini, jadi bisa dimatikan lewat
+        # OPENROUTER_JSON_MODE=false.
         if response_format is not None:
             kwargs["response_format"] = response_format
-        elif settings.openrouter_json_mode:
+        elif use_json_mode and settings.openrouter_json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
         response = self.client.chat.completions.create(**kwargs)
-        answer = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        answer = choice.message.content or ""
+        if choice.finish_reason == "length":
+            # Tanpa log ini gejalanya hanya terlihat sebagai "JSON tidak valid".
+            logger.warning(
+                "Jawaban LLM terpotong (finish_reason=length, max_tokens=%s, model=%s). "
+                "Naikkan RAG_MAX_ANSWER_TOKENS/CHAT_MAX_ANSWER_TOKENS; model reasoning memakai "
+                "jatah token yang sama untuk proses berpikir.",
+                max_tokens,
+                kwargs["model"],
+            )
         return answer.strip()

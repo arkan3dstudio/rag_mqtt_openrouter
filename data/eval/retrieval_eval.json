@@ -1,0 +1,398 @@
+{
+  "description": "Test set evaluasi retrieval RAG. Pertanyaan ditulis dengan gaya petani (parafrase, bukan salinan teks dokumen). Sebuah chunk dianggap relevan bila teksnya (tanpa header nama file) memenuhi SEMUA grup 'must' (tiap grup = regex alternatif) dan komoditas chunk tidak bertentangan dengan 'crop'. Kasus 'telemetry' memakai jalur multi-query MQTT dari payload sensor.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "padi_bwd",
+      "crop": "padi",
+      "question": "kapan harus nambah urea di padi kalau lihat warna daunnya",
+      "must": [
+        "bagan warna daun|\\bBWD\\b"
+      ]
+    },
+    {
+      "id": "padi_dosis_npk",
+      "crop": "padi",
+      "question": "berapa takaran pupuk urea sp36 kcl untuk sawah per hektar",
+      "must": [
+        "urea",
+        "kg ?/ ?ha|kg ha|kg per hektar"
+      ]
+    },
+    {
+      "id": "padi_wereng",
+      "crop": "padi",
+      "question": "sawah saya diserang wereng coklat gimana cara ngatasinnya",
+      "must": [
+        "wereng",
+        "kendali|insektisida|musuh alami|predator"
+      ]
+    },
+    {
+      "id": "padi_blas",
+      "crop": "padi",
+      "question": "daun padi ada bercak bentuk belah ketupat itu penyakit apa",
+      "must": [
+        "\\bblas\\b|blast|pyricularia"
+      ]
+    },
+    {
+      "id": "padi_tungro",
+      "crop": "padi",
+      "question": "padi kerdil daunnya kuning oranye apa penyebabnya dan siapa yang menularkan",
+      "must": [
+        "tungro"
+      ]
+    },
+    {
+      "id": "padi_pengairan_berselang",
+      "crop": "padi",
+      "question": "cara hemat air di sawah dengan dikeringkan lalu digenangi bergantian",
+      "must": [
+        "berselang|intermittent|basah.{0,3}kering|\\bAWD\\b"
+      ]
+    },
+    {
+      "id": "padi_legowo",
+      "crop": "padi",
+      "question": "sistem tanam yang ada barisan kosongnya biar anakan banyak",
+      "must": [
+        "legowo"
+      ]
+    },
+    {
+      "id": "padi_panen",
+      "crop": "padi",
+      "question": "tanda-tanda padi sudah boleh dipanen",
+      "must": [
+        "panen",
+        "menguning|90 ?%|95 ?%|gabah"
+      ]
+    },
+    {
+      "id": "padi_sulfat_masam",
+      "crop": "padi",
+      "question": "nanam padi di lahan pasang surut yang tanahnya masam",
+      "must": [
+        "pasang surut|sulfat masam"
+      ]
+    },
+    {
+      "id": "padi_seleksi_benih",
+      "crop": "padi",
+      "question": "cara milih benih padi yang bagus direndam air garam",
+      "must": [
+        "garam|\\bZA\\b|larutan",
+        "benih"
+      ]
+    },
+    {
+      "id": "padi_jerami",
+      "crop": "padi",
+      "question": "apakah jerami sisa panen bagus dikembalikan ke sawah",
+      "must": [
+        "jerami",
+        "kalium|\\bK2O\\b|bahan organik|kompos|hara"
+      ]
+    },
+    {
+      "id": "padi_varietas_tahan",
+      "crop": "padi",
+      "question": "varietas padi apa yang tahan serangan wereng",
+      "must": [
+        "varietas|inpari",
+        "wereng"
+      ]
+    },
+    {
+      "id": "padi_keong",
+      "crop": "padi",
+      "question": "bibit padi habis dimakan keong mas gimana",
+      "must": [
+        "keong"
+      ]
+    },
+    {
+      "id": "padi_tikus",
+      "crop": "padi",
+      "question": "cara mengusir tikus yang merusak sawah",
+      "must": [
+        "tikus"
+      ]
+    },
+    {
+      "id": "jagung_urea_hst",
+      "crop": "jagung",
+      "question": "jagung umur berapa hari dikasih pupuk urea pertama",
+      "must": [
+        "\\bHST\\b|hari setelah tanam",
+        "urea|pupuk N"
+      ]
+    },
+    {
+      "id": "jagung_bulai",
+      "crop": "jagung",
+      "question": "daun jagung bergaris putih kekuningan seperti tepung penyakit apa",
+      "must": [
+        "bulai|peronosclerospora"
+      ]
+    },
+    {
+      "id": "jagung_panen",
+      "crop": "jagung",
+      "question": "ciri jagung pipilan siap dipanen",
+      "must": [
+        "panen",
+        "klobot|black layer|lapisan hitam|kering|biji"
+      ]
+    },
+    {
+      "id": "jagung_jarak_tanam",
+      "crop": "jagung",
+      "question": "jarak tanam jagung yang dianjurkan berapa cm",
+      "must": [
+        "jarak tanam",
+        "cm"
+      ]
+    },
+    {
+      "id": "kedelai_jarak",
+      "crop": "kedelai",
+      "question": "kedelai ditanam pakai tugal jaraknya berapa",
+      "must": [
+        "jarak tanam|tugal",
+        "\\d+ ?cm"
+      ]
+    },
+    {
+      "id": "kedelai_panen",
+      "crop": "kedelai",
+      "question": "kapan kedelai siap dipanen dilihat dari polongnya",
+      "must": [
+        "panen",
+        "polong"
+      ]
+    },
+    {
+      "id": "bawang_pupuk",
+      "crop": "bawang_merah",
+      "question": "pupuk urea dan za untuk bawang merah berapa kilo",
+      "must": [
+        "\\bZA\\b|urea",
+        "kg"
+      ]
+    },
+    {
+      "id": "bawang_ketinggian",
+      "crop": "bawang_merah",
+      "question": "bawang merah cocoknya ditanam di dataran rendah atau tinggi",
+      "must": [
+        "dpl|dataran rendah|ketinggian"
+      ]
+    },
+    {
+      "id": "tomat_penyakit_layu",
+      "crop": "tomat",
+      "question": "tanaman tomat tiba-tiba layu lalu mati kenapa",
+      "must": [
+        "layu"
+      ]
+    },
+    {
+      "id": "tomat_ajir",
+      "crop": "tomat",
+      "question": "kenapa tanaman tomat perlu dikasih kayu penyangga",
+      "must": [
+        "ajir|turus|penyangga|tegakan"
+      ]
+    },
+    {
+      "id": "cabai_pupuk",
+      "crop": "cabai_merah",
+      "question": "pengaruh pemupukan ke hasil panen cabai merah",
+      "must": [
+        "cabai|capsicum",
+        "pupuk|pemupukan"
+      ]
+    },
+    {
+      "id": "timun_pupuk",
+      "crop": "timun",
+      "question": "pupuk yang bagus untuk mentimun",
+      "must": [
+        "timun|cucumis",
+        "pupuk|pemupukan"
+      ]
+    },
+    {
+      "id": "kentang_hasil",
+      "crop": "kentang",
+      "question": "cara meningkatkan hasil umbi kentang",
+      "must": [
+        "kentang|tuberosum",
+        "umbi|hasil"
+      ]
+    },
+    {
+      "id": "umum_kapur",
+      "crop": "",
+      "question": "tanah saya asam perlu ditabur kapur dolomit tidak",
+      "must": [
+        "kapur|dolomit|pengapuran",
+        "masam|asam|\\bpH\\b"
+      ]
+    },
+    {
+      "id": "umum_kurang_n",
+      "crop": "",
+      "question": "gejala tanaman yang kekurangan unsur nitrogen",
+      "must": [
+        "nitrogen",
+        "kuning|klorosis|pucat"
+      ]
+    },
+    {
+      "id": "umum_salin",
+      "crop": "",
+      "question": "tanah banyak garamnya apa pengaruhnya ke tanaman",
+      "must": [
+        "\\bsalin|kadar garam|garam terlarut"
+      ]
+    },
+    {
+      "id": "umum_kompos",
+      "crop": "",
+      "question": "cara bikin pupuk dari sisa daun dan kotoran ternak",
+      "must": [
+        "kompos|pupuk kandang|pengomposan"
+      ]
+    },
+    {
+      "id": "umum_drainase",
+      "crop": "",
+      "question": "lahan saya sering tergenang air kalau hujan harus bagaimana",
+      "must": [
+        "drainase|saluran|parit"
+      ]
+    },
+    {
+      "id": "umum_fosfor",
+      "crop": "",
+      "question": "apa gunanya unsur fosfor buat tanaman",
+      "must": [
+        "fosfor|fosfat|P2O5",
+        "akar|perakaran|bunga|biji|energi"
+      ]
+    },
+    {
+      "id": "umum_kalium",
+      "crop": "",
+      "question": "fungsi kalium untuk buah dan daya tahan tanaman",
+      "must": [
+        "kalium",
+        "buah|tahan|kualitas|kekuatan"
+      ]
+    },
+    {
+      "id": "telemetry_padi_p_tinggi",
+      "type": "telemetry",
+      "crop": "padi",
+      "payload": {
+        "t": 28.3,
+        "h": 55,
+        "ec": 950,
+        "ph": 6.3,
+        "n": 80,
+        "p": 140,
+        "k": 180,
+        "f": 700,
+        "crop": "padi",
+        "growth_stage": "vegetatif"
+      },
+      "must": [
+        "fosfor|fosfat|SP-?36|P2O5"
+      ]
+    },
+    {
+      "id": "telemetry_padi_n_rendah",
+      "type": "telemetry",
+      "crop": "padi",
+      "payload": {
+        "t": 28.3,
+        "h": 60,
+        "ec": 700,
+        "ph": 6.2,
+        "n": 15,
+        "p": 35,
+        "k": 170,
+        "f": 500,
+        "crop": "padi",
+        "growth_stage": "vegetatif"
+      },
+      "must": [
+        "nitrogen|urea"
+      ]
+    },
+    {
+      "id": "telemetry_padi_ph_asam",
+      "type": "telemetry",
+      "crop": "padi",
+      "payload": {
+        "t": 28.0,
+        "h": 60,
+        "ec": 700,
+        "ph": 4.2,
+        "n": 70,
+        "p": 35,
+        "k": 170,
+        "f": 600,
+        "crop": "padi",
+        "growth_stage": "awal_tanam"
+      },
+      "must": [
+        "kapur|dolomit|pengapuran",
+        "masam|asam|\\bpH\\b"
+      ]
+    },
+    {
+      "id": "telemetry_jagung_k_rendah",
+      "type": "telemetry",
+      "crop": "jagung",
+      "payload": {
+        "t": 29.0,
+        "h": 45,
+        "ec": 800,
+        "ph": 6.4,
+        "n": 90,
+        "p": 40,
+        "k": 50,
+        "f": 600,
+        "crop": "jagung",
+        "growth_stage": "pembungaan"
+      },
+      "must": [
+        "kalium|KCl|K2O"
+      ]
+    },
+    {
+      "id": "telemetry_cabai_ec_tinggi",
+      "type": "telemetry",
+      "crop": "cabai_merah",
+      "payload": {
+        "t": 30.0,
+        "h": 50,
+        "ec": 3900,
+        "ph": 6.5,
+        "n": 80,
+        "p": 40,
+        "k": 250,
+        "f": 800,
+        "crop": "cabai_merah",
+        "growth_stage": "pembuahan"
+      },
+      "must": [
+        "\\bsalin|garam|daya hantar|\\bEC\\b"
+      ]
+    }
+  ]
+}

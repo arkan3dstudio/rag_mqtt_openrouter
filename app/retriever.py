@@ -7,11 +7,15 @@ import re
 from typing import Any
 
 import joblib
-from sklearn.feature_extraction.text import TfidfVectorizer
+import numpy as np
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 from app.chunker import Chunk
 from app.config import settings
+
+
+INDEX_SCHEMA_VERSION = "1.3.0-content-first"
 
 
 @dataclass
@@ -45,6 +49,9 @@ AGRONOMY_SYNONYMS: dict[str, list[str]] = {
     "uji_tanah": ["uji tanah", "analisis tanah", "soil test", "laboratorium tanah", "validasi lapang"],
     "pemupukan_berimbang": ["pemupukan berimbang", "rekomendasi pupuk", "dosis pupuk", "pupuk majemuk", "pupuk organik", "bahan organik"],
     "faktor_pembatas": ["faktor pembatas", "limiting factor", "cek gejala", "serapan hara", "akar", "stres tanaman"],
+    # Satuan & singkatan yang ditulis berbeda di dokumen vs pertanyaan petani.
+    "ton_per_ha": ["t/ha", "ton/ha", "ton per hektar", "ton per hektare", "ton/hektar"],
+    "vub": ["varietas unggul baru", "vub"],
 }
 
 DOC_TYPE_WEIGHT = {
@@ -97,10 +104,127 @@ def normalize_agronomy_text(text: str) -> str:
     return normalized
 
 
+# Ungkapan petani -> istilah teknis dokumen (hanya untuk QUERY, bukan dokumen).
+# Disusun dari kegagalan di data/eval/retrieval_eval.json; padi_holdout.json
+# sengaja tidak dipakai agar skor held-out tetap jujur.
+FARMER_PHRASE_EXPANSIONS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"hemat air|dikeringkan|digenang\w*|bergantian|macak"),
+     "pengairan berselang intermittent irigasi basah kering"),
+    (re.compile(r"siap (di)?panen|boleh dipanen|waktu panen|saat panen|tanda\W*tanda\W+\w+\W+(sudah\W+)?(siap|boleh)\W+dipanen"),
+     "umur panen optimal gabah menguning panen"),
+    # Wajib ada konteks pupuk: "berapa kilo benih" tidak boleh ditarik ke pemupukan.
+    (re.compile(r"(?=.*\b(pupuk|urea|sp-?36|kcl|npk|phonska|za)\b).*(takaran|berapa (kilo|kg)|dosis|banyaknya)"),
+     "dosis takaran rekomendasi pemupukan kg/ha"),
+    (re.compile(r"baris(an)? kosong|lorong"), "jajar legowo"),
+    (re.compile(r"warna daun"), "bagan warna daun BWD"),
+    (re.compile(r"\b(ngatasi\w*|mengatasi|basmi\w*|usir\w*|mengusir|membasmi)\b"), "pengendalian"),
+    (re.compile(r"\b(nambah|tambah(an)?)\b"), "pemberian susulan"),
+]
+
+
+def farmer_phrase_terms(question: str) -> str:
+    lowered = str(question or "").lower()
+    terms = [expansion for pattern, expansion in FARMER_PHRASE_EXPANSIONS if pattern.search(lowered)]
+    return " ".join(terms)
+
+
 def expand_query(question: str) -> str:
     if not settings.enable_query_expansion:
         return question
-    return normalize_agronomy_text(question)
+    terms = farmer_phrase_terms(question)
+    return normalize_agronomy_text(f"{question} {terms}".strip())
+
+
+def _searchable_chunk_text(chunk: Chunk) -> str:
+    """Return semantic page content without repeated source prefixes.
+
+    Every chunk keeps its source header for LLM traceability, but indexing that
+    header made cover pages rank highly just because the title contained the
+    crop name. Metadata is handled by filters/reranking and must not dominate
+    cosine similarity.
+    """
+    text = str(chunk.text or "")
+    text = re.sub(r"(?im)^(Dokumen|Sumber|Halaman):[^\n]*\n?", "", text)
+    text = re.sub(r"(?im)^Bagian:[^\n]*\n?", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if chunk.section and str(chunk.section).strip() not in text[:160]:
+        text = f"{chunk.section}\n{text}".strip()
+    return text
+
+
+_LETTER_SPACED = re.compile(r"(?:\b\w\b ){6,}")
+_BIBLIOGRAPHY_HEADING = re.compile(r"\b(daftar pustaka|daftar referensi|bibliography|references)\b", re.IGNORECASE)
+_REFERENCE_MARKERS = re.compile(r"et al\.|\(\d{4}\)|\b(?:19|20)\d{2}\.\s|\bjurnal\b|\bjournal\b|\bvol\.|\bpp\.|\bdoi\b|https?://", re.IGNORECASE)
+
+
+def _noise_factor(text: str) -> float:
+    """Down-rank extraction noise that outranked real content in the eval set.
+
+    - Judul bab yang terekstrak dengan spasi antar huruf ("B A B 4 P E R K ...").
+    - Potongan daftar pustaka (banyak penanda sitasi dalam satu chunk).
+    """
+    factor = 1.0
+    if _LETTER_SPACED.search(text):
+        factor *= 0.4
+    # Halaman pustaka hasil OCR jarang punya penanda sitasi yang rapi, jadi
+    # judulnya sendiri juga dipakai sebagai sinyal.
+    if len(_REFERENCE_MARKERS.findall(text)) >= 4 or _BIBLIOGRAPHY_HEADING.search(text):
+        factor *= 0.5
+    return factor
+
+
+def _content_quality_factor(chunk: Chunk) -> float:
+    """Down-rank covers, separators, table-of-content and reference fragments."""
+    text = _searchable_chunk_text(chunk)
+    token_count = len(re.findall(r"(?u)\b\w[\w\-.]+\b", text))
+    lowered = text.lower()
+    if "daftar isi" in lowered or len(re.findall(r"\.{5,}", text)) >= 3:
+        return 0.35
+    if token_count < 8:
+        return 0.15
+    noise = _noise_factor(text)
+    if token_count < 20:
+        return 0.55 * noise
+    if token_count < 35:
+        return 0.80 * noise
+    return noise
+
+
+NEAR_DUPLICATE_JACCARD = 0.6
+
+
+def _shingles(text: str, size: int = 5) -> set[int]:
+    words = re.findall(r"\w+", re.sub(r"(?im)^(Dokumen|Sumber|Halaman|Bagian):[^\n]*\n?", "", text or "").lower())
+    if len(words) < size:
+        return {hash(" ".join(words))} if words else set()
+    return {hash(" ".join(words[i:i + size])) for i in range(len(words) - size + 1)}
+
+
+def suppress_near_duplicates(results: list[Any], top_k: int, threshold: float = NEAR_DUPLICATE_JACCARD) -> list[Any]:
+    """Keep the best-ranked copy of near-identical passages.
+
+    Korpus memuat edisi buku yang tumpang tindih (mis. dua edisi "Rekomendasi
+    Budidaya Padi ... Berbagai Ekosistem", 69% teks sama). Tanpa ini, satu
+    paragraf bisa memakan dua slot top-k dan menggeser bukti lain.
+    """
+    kept: list[Any] = []
+    kept_shingles: list[set[int]] = []
+    for item in results:
+        text = item.get("text") if isinstance(item, dict) else getattr(item, "text", "")
+        current = _shingles(str(text or ""))
+        duplicate = False
+        for previous in kept_shingles:
+            union = len(current | previous)
+            if union and len(current & previous) / union >= threshold:
+                duplicate = True
+                break
+        if duplicate:
+            continue
+        kept.append(item)
+        kept_shingles.append(current)
+        if len(kept) >= top_k:
+            break
+    return kept
 
 
 def _chunk_from_payload(payload: dict[str, Any]) -> Chunk:
@@ -163,42 +287,44 @@ def _rerank_bonus(chunk: Chunk, filters: dict[str, Any] | None) -> float:
 
         if crop_filter:
             if crop_meta and (crop_filter in crop_meta or crop_meta in crop_filter):
-                bonus += 0.18
+                # Explicit document metadata is stronger than a crop name that
+                # merely appears inside a broad multi-crop textbook.
+                bonus += 0.22
             elif not crop_meta and crop_filter.replace("_", " ") in chunk.text.lower():
-                bonus += 0.08
+                bonus += 0.04
 
         if stage_filter:
             if stage_meta and (stage_filter in stage_meta or stage_meta in stage_filter):
-                bonus += 0.06
-            elif not stage_meta and stage_filter.replace("_", " ") in chunk.text.lower():
                 bonus += 0.03
+            elif not stage_meta and stage_filter.replace("_", " ") in chunk.text.lower():
+                bonus += 0.01
 
-        bonus += min(_topic_hits(chunk, filters) * 0.015, 0.09)
+        bonus += min(_topic_hits(chunk, filters) * 0.008, 0.04)
 
         preferred_doc_types = {str(x).lower() for x in filters.get("preferred_doc_types", [])}
         issue_parameters = [str(x).lower() for x in filters.get("issue_parameters", [])]
         if preferred_doc_types:
             doc_type_preview = str(metadata.get("doc_type") or metadata.get("jenis_dokumen") or "").lower()
             if doc_type_preview in preferred_doc_types:
-                bonus += 0.06
+                bonus += 0.02
         if issue_parameters:
             haystack = _stringify([chunk.text, metadata]).lower().replace("_", " ")
-            bonus += min(sum(1 for item in issue_parameters if item and item in haystack) * 0.03, 0.09)
+            bonus += min(sum(1 for item in issue_parameters if item and item in haystack) * 0.02, 0.04)
 
     authority = str(metadata.get("authority") or "").upper()
     if authority == "A":
-        bonus += 0.08
+        bonus += 0.02
     elif authority == "B":
-        bonus += 0.04
+        bonus += 0.01
 
     doc_type = str(metadata.get("doc_type") or "unknown").lower()
     source_type = str(metadata.get("source_type") or "unknown").lower()
-    bonus += DOC_TYPE_WEIGHT.get(doc_type, 0.0)
+    bonus += DOC_TYPE_WEIGHT.get(doc_type, 0.0) * 0.12
 
     if source_type in {"ebook_manual_resmi", "manual", "sop", "petunjuk_teknis"}:
-        bonus += 0.08
+        bonus += 0.015
     elif source_type in {"paper", "paper_riset_asli", "jurnal", "journal"}:
-        bonus += 0.025
+        bonus += 0.008
 
     return bonus
 
@@ -227,14 +353,89 @@ class TfidfRetriever:
         )
         self.matrix = None
         self.chunks: list[Chunk] = []
+        # Komponen hybrid (opsional; index lama tanpa komponen ini tetap jalan
+        # dengan TF-IDF kata saja).
+        self.char_vectorizer: TfidfVectorizer | None = None
+        self.char_matrix = None
+        self.bm25_vectorizer: CountVectorizer | None = None
+        self.bm25_matrix = None
+        self.bm25_idf = None
 
-    def fit(self, chunks: list[Chunk]) -> None:
+    @property
+    def has_hybrid(self) -> bool:
+        return self.char_matrix is not None and self.bm25_matrix is not None
+
+    def fit(self, chunks: list[Chunk], hybrid: bool | None = None) -> None:
         if not chunks:
             raise ValueError("chunks kosong. Tidak bisa membuat retriever.")
 
         self.chunks = chunks
-        chunk_texts = [normalize_agronomy_text(chunk.text + "\n" + _stringify(chunk.metadata)) for chunk in chunks]
+        searchable = [_searchable_chunk_text(chunk) for chunk in chunks]
+        chunk_texts = [normalize_agronomy_text(text) for text in searchable]
         self.matrix = self.vectorizer.fit_transform(chunk_texts)
+
+        if hybrid is None:
+            hybrid = settings.retrieval_mode == "hybrid"
+        if hybrid:
+            self._fit_hybrid(searchable, chunk_texts)
+
+    def build_hybrid(self) -> None:
+        searchable = [_searchable_chunk_text(chunk) for chunk in self.chunks]
+        self._fit_hybrid(searchable, [normalize_agronomy_text(text) for text in searchable])
+
+    def _fit_hybrid(self, searchable: list[str], normalized: list[str]) -> None:
+        # N-gram karakter menangkap kata berimbuhan (pupuk/pemupukan,
+        # kurang/kekurangan) yang luput dari TF-IDF per kata.
+        self.char_vectorizer = TfidfVectorizer(
+            analyzer="char_wb",
+            ngram_range=(3, 5),
+            sublinear_tf=True,
+            # min_df=2 membuang n-gram unik pada korpus besar, tetapi pada korpus
+            # sangat kecil bisa membuang semua term (ValueError).
+            min_df=2 if len(searchable) >= 50 else 1,
+            max_features=settings.char_ngram_max_features,
+            lowercase=True,
+            dtype=np.float32,
+        )
+        self.char_matrix = self.char_vectorizer.fit_transform(searchable)
+
+        # BM25 (k1=1.2, b=0.75): normalisasi panjang chunk yang lebih baik dari cosine.
+        self.bm25_vectorizer = CountVectorizer(lowercase=True, token_pattern=r"(?u)\b\w[\w\-\.]+\b")
+        tf = self.bm25_vectorizer.fit_transform(normalized).tocsr().astype(np.float32)
+        doc_len = np.asarray(tf.sum(axis=1)).ravel()
+        avg_len = float(doc_len.mean()) or 1.0
+        doc_freq = np.bincount(tf.indices, minlength=tf.shape[1])
+        n_docs = tf.shape[0]
+        self.bm25_idf = np.log(1 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5)).astype(np.float32)
+        k1, b = 1.2, 0.75
+        rows = np.repeat(np.arange(n_docs), np.diff(tf.indptr))
+        tf.data = tf.data * (k1 + 1) / (tf.data + k1 * (1 - b + b * doc_len[rows] / avg_len))
+        self.bm25_matrix = tf.tocsc()
+
+    def _bm25_scores(self, expanded_question: str) -> np.ndarray:
+        query_terms = self.bm25_vectorizer.transform([expanded_question]).indices
+        if len(query_terms) == 0:
+            return np.zeros(self.bm25_matrix.shape[0], dtype=np.float32)
+        scores = np.asarray(
+            self.bm25_matrix[:, query_terms].multiply(self.bm25_idf[query_terms]).sum(axis=1)
+        ).ravel()
+        peak = float(scores.max())
+        return scores / peak if peak > 0 else scores
+
+    def _ranking_scores(self, question: str, expanded: str, word_scores: np.ndarray) -> np.ndarray:
+        """Hybrid score for ORDERING only.
+
+        Field ``score`` pada hasil tetap cosine TF-IDF kata agar ambang MIN_SCORE
+        dan confidence MQTT tidak bergeser; skala skor hybrid berbeda.
+        """
+        if not (self.has_hybrid and settings.retrieval_mode == "hybrid"):
+            return word_scores
+        char_query = f"{question} {farmer_phrase_terms(question)}".strip() if settings.enable_query_expansion else question
+        char_scores = cosine_similarity(self.char_vectorizer.transform([char_query]), self.char_matrix).ravel()
+        # BM25 dinormalisasi ke [0,1] lalu diskalakan ke puncak cosine kata
+        # supaya ketiga sinyal berkontribusi seimbang.
+        bm25_scores = self._bm25_scores(expanded) * float(word_scores.max())
+        return (word_scores + char_scores + bm25_scores) / 3.0
 
     def search(
         self,
@@ -252,12 +453,19 @@ class TfidfRetriever:
             return []
 
         active_filters = filters or metadata_filters or filter or {}
-        question_vector = self.vectorizer.transform([expand_query(question)])
+        expanded = expand_query(question)
+        question_vector = self.vectorizer.transform([expanded])
         scores = cosine_similarity(question_vector, self.matrix).flatten()
+        ranking = self._ranking_scores(question, expanded, scores)
 
         # Ambil kandidat lebih banyak dulu, lalu soft-filter + rerank.
         candidate_count = min(len(self.chunks), max(top_k * 12, 80))
-        top_indices = scores.argsort()[::-1][:candidate_count]
+        # argpartition O(n) lalu sort kecil, bukan sort penuh semua chunk per query.
+        if candidate_count < len(ranking):
+            partition = np.argpartition(ranking, -candidate_count)[-candidate_count:]
+        else:
+            partition = np.arange(len(ranking))
+        top_indices = partition[np.argsort(ranking[partition])[::-1]]
 
         filtered_indices = [idx for idx in top_indices if _metadata_matches(self.chunks[int(idx)], active_filters)]
         if not filtered_indices:
@@ -267,8 +475,15 @@ class TfidfRetriever:
         for raw_index in filtered_indices:
             index = int(raw_index)
             chunk = self.chunks[index]
-            base_score = float(scores[index]) if math.isfinite(float(scores[index])) else 0.0
-            rerank_score = base_score + _rerank_bonus(chunk, active_filters)
+            raw_score = float(scores[index]) if math.isfinite(float(scores[index])) else 0.0
+            raw_rank = float(ranking[index]) if math.isfinite(float(ranking[index])) else 0.0
+            quality = _content_quality_factor(chunk)
+            base_score = raw_score * quality
+            # Authority/doc-type bonuses are tie breakers, not substitutes for
+            # semantic relevance. A zero-score cover page must remain at zero.
+            relevance_gate = min(max(base_score, 0.0) / 0.15, 1.0)
+            rerank_bonus = min(_rerank_bonus(chunk, active_filters), 0.30) * relevance_gate
+            rerank_score = raw_rank * quality + rerank_bonus
             results.append(
                 RetrievedChunk(
                     score=base_score,
@@ -284,19 +499,23 @@ class TfidfRetriever:
             )
 
         results.sort(key=lambda item: item.rerank_score if item.rerank_score is not None else item.score, reverse=True)
-        return results[:top_k]
+        return suppress_near_duplicates(results, top_k)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "version": "1.2.0-agronomy",
+            "version": INDEX_SCHEMA_VERSION,
             "max_features": self.max_features,
             "ngram_max": self.ngram_max,
             "vectorizer": self.vectorizer,
             "matrix": self.matrix,
             "chunks": [asdict(chunk) for chunk in self.chunks],
         }
-        joblib.dump(payload, path)
+        # Tulis ke file sementara lalu ganti atomik: worker yang sedang memuat
+        # index tidak pernah membaca file setengah jadi.
+        tmp_path = path.with_name(path.name + ".tmp")
+        joblib.dump(payload, tmp_path)
+        tmp_path.replace(path)
 
     @classmethod
     def load(cls, path: Path) -> "TfidfRetriever":
@@ -311,4 +530,9 @@ class TfidfRetriever:
         retriever.vectorizer = payload["vectorizer"]
         retriever.matrix = payload["matrix"]
         retriever.chunks = [_chunk_from_payload(chunk) for chunk in payload.get("chunks", [])]
+        if settings.retrieval_mode == "hybrid" and retriever.chunks:
+            # Komponen hybrid dibangun di memori, tidak disimpan ke disk: file
+            # index tetap ~26 MB (versi tersimpan ~100 MB) dan index lama tidak
+            # perlu dibangun ulang. Biaya: beberapa detik saat startup.
+            retriever.build_hybrid()
         return retriever

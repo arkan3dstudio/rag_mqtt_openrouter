@@ -1,0 +1,152 @@
+{
+  "description": "Set uji PADI held-out v2. Ditulis SEBELUM perbaikan retrieval putaran ke-2 (padi_holdout.json sudah dipakai untuk diagnosis sehingga kini berstatus dev). Jangan dipakai untuk menyusun aturan/kamus.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "h2_hama_putih_palsu",
+      "crop": "padi",
+      "question": "daun padi tergulung dan ada garis putih bekas dimakan ulat",
+      "must": [
+        "hama putih palsu|penggulung daun|cnaphalocrocis"
+      ]
+    },
+    {
+      "id": "h2_ganjur",
+      "crop": "padi",
+      "question": "anakan padi berubah jadi seperti daun bawang",
+      "must": [
+        "ganjur|orseolia|daun bawang"
+      ]
+    },
+    {
+      "id": "h2_busuk_pelepah",
+      "crop": "padi",
+      "question": "pelepah daun padi ada bercak besar lonjong abu-abu dekat air",
+      "must": [
+        "hawar pelepah|busuk pelepah|rhizoctonia"
+      ]
+    },
+    {
+      "id": "h2_bercak_coklat",
+      "crop": "padi",
+      "question": "bercak coklat bulat kecil di daun padi pada tanah kurang subur",
+      "must": [
+        "bercak cokelat|bercak coklat|helminthosporium|bipolaris|cochliobolus"
+      ]
+    },
+    {
+      "id": "h2_kerdil_rumput",
+      "crop": "padi",
+      "question": "rumpun padi kerdil dengan anakan sangat banyak seperti rumput",
+      "must": [
+        "kerdil rumput|grassy stunt"
+      ]
+    },
+    {
+      "id": "h2_waktu_tanam_serempak",
+      "crop": "padi",
+      "question": "kenapa petani satu hamparan harus tanam bersamaan",
+      "must": [
+        "serempak|serentak"
+      ]
+    },
+    {
+      "id": "h2_pupuk_dasar",
+      "crop": "padi",
+      "question": "pupuk yang diberikan pertama kali sebelum atau saat tanam padi",
+      "must": [
+        "pupuk dasar|pemupukan dasar|pemupukan pertama"
+      ]
+    },
+    {
+      "id": "h2_rendemen",
+      "crop": "padi",
+      "question": "berapa persen beras yang didapat dari gabah setelah digiling",
+      "must": [
+        "rendemen|beras giling|beras kepala"
+      ]
+    },
+    {
+      "id": "h2_panen_terlambat",
+      "crop": "padi",
+      "question": "apa ruginya kalau padi telat dipanen",
+      "must": [
+        "panen",
+        "rontok|susut|kehilangan hasil|patah"
+      ]
+    },
+    {
+      "id": "h2_hibrida",
+      "crop": "padi",
+      "question": "padi hibrida apa bedanya dengan padi biasa, benihnya boleh ditanam ulang",
+      "must": [
+        "hibrida"
+      ]
+    },
+    {
+      "id": "h2_rawa_lebak",
+      "crop": "padi",
+      "question": "menanam padi di rawa yang tergenang saat musim hujan",
+      "must": [
+        "lebak|rawa"
+      ]
+    },
+    {
+      "id": "h2_zn",
+      "crop": "padi",
+      "question": "kekurangan seng pada padi daunnya bagaimana",
+      "must": [
+        "seng|\\bZn\\b|zinc"
+      ]
+    },
+    {
+      "id": "h2_tanam_benih_langsung",
+      "crop": "padi",
+      "question": "menanam padi langsung sebar benih tanpa persemaian",
+      "must": [
+        "tabela|tanam benih langsung|tanam langsung|sebar langsung"
+      ]
+    },
+    {
+      "id": "h2_pengeringan",
+      "crop": "padi",
+      "question": "cara menjemur gabah yang benar setelah panen",
+      "must": [
+        "pengeringan|penjemuran|dijemur|dikeringkan"
+      ]
+    },
+    {
+      "id": "h2_pestisida_bijak",
+      "crop": "padi",
+      "question": "kapan sebaiknya petani menyemprot insektisida",
+      "must": [
+        "ambang|pengamatan|insektisida|pestisida"
+      ]
+    },
+    {
+      "id": "h2_musuh_alami",
+      "crop": "padi",
+      "question": "serangga yang membantu memakan hama di sawah",
+      "must": [
+        "musuh alami|predator|parasitoid|laba-laba"
+      ]
+    },
+    {
+      "id": "h2_bibit_per_lubang",
+      "crop": "padi",
+      "question": "satu lubang tanam diisi berapa batang bibit padi",
+      "must": [
+        "bibit",
+        "per (lubang|rumpun)|batang|\\d+ ?- ?\\d+ bibit"
+      ]
+    },
+    {
+      "id": "h2_genangan_pemupukan",
+      "crop": "padi",
+      "question": "waktu memupuk sawah airnya harus macak-macak atau tergenang",
+      "must": [
+        "macak|tergenang|genangan|air"
+      ]
+    }
+  ]
+}

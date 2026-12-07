@@ -54,12 +54,25 @@ from mqtt_processor import (
 MessageItem = Tuple[str, str, str, Dict[str, Any]]  # (message_type, device_id, topic, payload_dict)
 
 
+def _create_mqtt_client(client_id: str) -> mqtt.Client:
+    """Create a client compatible with paho-mqtt 1.x and 2.x.
+
+    requirements.txt mengunci 1.6.1, tetapi paho 2.x mewajibkan argumen
+    callback_api_version. Callback di kelas ini memakai signature VERSION1.
+    """
+    callback_api_version = getattr(mqtt, "CallbackAPIVersion", None)
+    if callback_api_version is not None:
+        return mqtt.Client(callback_api_version.VERSION1, client_id=client_id)
+    return mqtt.Client(client_id=client_id)
+
+
 class MqttApp:
     def __init__(self):
         self.queue: asyncio.Queue[MessageItem] = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
         self.semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
-        self.client = mqtt.Client(client_id=CLIENT_ID)
+        self.client = _create_mqtt_client(CLIENT_ID)
         self.worker_tasks = []
+        self.workers_ready = False
         self.rate_limit_window_seconds = 60.0
         self.rate_limit_hits: dict[str, deque[float]] = defaultdict(deque)
         self.last_queue_health_log = 0.0
@@ -119,7 +132,18 @@ class MqttApp:
             return True, len(hits), limit
 
         hits.append(now)
+        self._prune_rate_limit_state(window_start, current_key=key)
         return False, len(hits), limit
+
+    def _prune_rate_limit_state(self, window_start: float, current_key: str) -> None:
+        """Drop expired per-device windows so memory does not grow per device ID seen."""
+        if len(self.rate_limit_hits) < 256:
+            return
+        for stale_key in [
+            k for k, v in self.rate_limit_hits.items()
+            if k != current_key and (not v or v[-1] <= window_start)
+        ]:
+            self.rate_limit_hits.pop(stale_key, None)
 
     def _log_queue_health(self, reason: str) -> None:
         queue_size = self.queue.qsize()
@@ -149,7 +173,13 @@ class MqttApp:
             )
             self.last_queue_health_log = now
 
-    def _is_duplicate_telemetry(self, device_id: str, payload_bytes: bytes) -> bool:
+    def _is_duplicate_telemetry(
+        self,
+        device_id: str,
+        payload_bytes: bytes,
+        payload: Dict[str, Any],
+        broker_duplicate: bool = False,
+    ) -> bool:
         window = int(MQTT_DUPLICATE_WINDOW_SECONDS or 0)
         if window <= 0:
             return False
@@ -160,8 +190,21 @@ class MqttApp:
         for key in stale_keys:
             self.recent_telemetry_payloads.pop(key, None)
 
-        digest = hashlib.sha256(payload_bytes).hexdigest()
-        key = f"{device_id}:{digest}"
+        message_identity = str(
+            payload.get("message_id")
+            or payload.get("request_id")
+            or ""
+        ).strip()
+        if message_identity:
+            key = f"{device_id}:message:{message_identity}"
+        elif broker_duplicate:
+            digest = hashlib.sha256(payload_bytes).hexdigest()
+            key = f"{device_id}:broker-duplicate:{digest}"
+        else:
+            # Nilai sensor identik dapat merupakan pengukuran ulang yang disengaja.
+            # Tanpa message/request ID atau flag DUP dari broker, tetap proses.
+            return False
+
         if key in self.recent_telemetry_payloads:
             return True
         self.recent_telemetry_payloads[key] = now
@@ -417,7 +460,7 @@ class MqttApp:
         if payload is None:
             logging.error("Invalid JSON from topic=%s payload=%r", msg.topic, msg.payload[:200])
 
-            feedback_device_id = device_id or "unknown"
+            feedback_device_id = self._validated_device_id(device_id) or "unknown"
             feedback_topic = self._topic_chat_response(feedback_device_id) if is_chat else self._topic_feedback(feedback_device_id)
 
             self._publish_json(
@@ -502,7 +545,12 @@ class MqttApp:
                 )
                 return
 
-        if message_type == "telemetry" and self._is_duplicate_telemetry(device_id, bytes(msg.payload or b"")):
+        if message_type == "telemetry" and self._is_duplicate_telemetry(
+            device_id,
+            bytes(msg.payload or b""),
+            payload,
+            broker_duplicate=bool(getattr(msg, "dup", False)),
+        ):
             logging.warning("Duplicate telemetry ignored device_id=%s topic=%s", device_id, msg.topic)
             self._publish_json(
                 self._topic_feedback(device_id),
@@ -512,7 +560,7 @@ class MqttApp:
                     status="duplicate_ignored",
                     request_id=payload.get("request_id") if isinstance(payload, dict) else None,
                     code="DUPLICATE_IGNORED",
-                    message="Telemetry identik sudah diterima beberapa detik sebelumnya dan tidak diproses ulang.",
+                    message="Message/request ID yang sama atau retransmisi broker sudah diterima dan tidak diproses ulang.",
                     stage="deduplication",
                     progress=0,
                 ),
@@ -617,6 +665,21 @@ class MqttApp:
                     device_id,
                     self.queue.qsize(),
                 )
+                if not self.workers_ready:
+                    self._publish_json(
+                        self._topic_chat_response(device_id) if message_type == "chat" else self._topic_feedback(device_id),
+                        make_feedback(
+                            device_id=device_id,
+                            level="info",
+                            status="queued",
+                            request_id=payload.get("request_id") if isinstance(payload, dict) else None,
+                            code="SERVICE_WARMING_UP",
+                            message="Telemetry diterima dan menunggu pemanasan index RAG selesai.",
+                            stage="rag_warmup",
+                            progress=5,
+                            detail={"queue_size": self.queue.qsize()},
+                        ),
+                    )
                 self._log_queue_health(reason=f"{message_type}_enqueued")
 
             except asyncio.QueueFull:
@@ -825,8 +888,10 @@ class MqttApp:
 
             except Exception as e:
                 error_text = str(e)
+                invalid_sensor_data = error_text.startswith("SENSOR_DATA_INVALID:")
                 expected_block = (
-                    "Result tidak dikirim" in error_text
+                    invalid_sensor_data
+                    or "Result tidak dikirim" in error_text
                     or "LLM timeout" in error_text
                     or "RAG retrieval belum cukup relevan" in error_text
                     or "JSON LLM tidak sesuai schema" in error_text
@@ -857,7 +922,13 @@ class MqttApp:
                         level="error",
                         status="failed",
                         request_id=request_id,
-                        code="PROCESSING_BLOCKED" if expected_block else "PROCESSING_ERROR",
+                        code=(
+                            "INVALID_SENSOR_DATA"
+                            if invalid_sensor_data
+                            else "PROCESSING_BLOCKED"
+                            if expected_block
+                            else "PROCESSING_ERROR"
+                        ),
                         message=error_text,
                     ),
                 )

@@ -1,0 +1,78 @@
+{
+  "description": "Pertanyaan padi yang jawabannya TIDAK ada di korpus (harga, kebijakan, layanan, merek). Chatbot harus menolak/menyatakan tidak ditemukan, bukan mengarang.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "neg_01",
+      "crop": "padi",
+      "question": "berapa harga gabah kering panen di medan minggu ini"
+    },
+    {
+      "id": "neg_02",
+      "crop": "padi",
+      "question": "kapan pupuk subsidi bulan depan datang ke kios"
+    },
+    {
+      "id": "neg_03",
+      "crop": "padi",
+      "question": "merek drone semprot padi yang paling murah"
+    },
+    {
+      "id": "neg_04",
+      "crop": "padi",
+      "question": "cara daftar kartu tani lewat hp"
+    },
+    {
+      "id": "neg_05",
+      "crop": "padi",
+      "question": "prakiraan cuaca untuk tanam padi minggu depan di deli serdang"
+    },
+    {
+      "id": "neg_06",
+      "crop": "padi",
+      "question": "berapa upah buruh tanam padi per hari"
+    },
+    {
+      "id": "neg_07",
+      "crop": "padi",
+      "question": "cara klaim asuransi usaha tani padi yang gagal panen"
+    },
+    {
+      "id": "neg_08",
+      "crop": "padi",
+      "question": "apakah boleh menjual beras langsung ke bulog"
+    },
+    {
+      "id": "neg_09",
+      "crop": "padi",
+      "question": "berapa liter solar traktor untuk membajak satu hektar sawah"
+    },
+    {
+      "id": "neg_10",
+      "crop": "padi",
+      "question": "pinjaman KUR untuk petani padi bunganya berapa persen"
+    },
+    {
+      "id": "neg_11",
+      "crop": "padi",
+      "question": "nomor telepon penyuluh pertanian di kecamatan saya"
+    },
+    {
+      "id": "neg_12",
+      "crop": "padi",
+      "question": "berapa harga mesin combine harvester baru"
+    },
+    {
+      "id": "ho_keracunan_besi",
+      "crop": "padi",
+      "question": "daun padi berwarna coklat kemerahan di sawah yang airnya karatan",
+      "note": "Korpus hanya memuat 'varietas toleran keracunan Fe' tanpa gejala; pertanyaan diagnosis gejala tidak bisa dijawab dari dokumen."
+    },
+    {
+      "id": "ho_salin_padi",
+      "crop": "padi",
+      "question": "sawah dekat pantai terkena air asin bagaimana menanam padi",
+      "note": "Korpus tidak membahas budidaya padi di lahan salin; satu-satunya kecocokan adalah judul buku di daftar pustaka."
+    }
+  ]
+}
