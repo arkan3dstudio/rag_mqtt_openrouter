@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from dotenv import load_dotenv
 
+from app.config import settings
+
 load_dotenv()
 
 
@@ -108,7 +110,7 @@ QUEUE_MAXSIZE = _get_int("QUEUE_MAXSIZE", 1000)
 MQTT_MAX_MESSAGES_PER_MINUTE = _get_int("MQTT_MAX_MESSAGES_PER_MINUTE", 6)
 MQTT_CHAT_MAX_MESSAGES_PER_MINUTE = _get_int("MQTT_CHAT_MAX_MESSAGES_PER_MINUTE", 6)
 MQTT_RATE_LIMIT_SCOPE = _get_str("MQTT_RATE_LIMIT_SCOPE", "device").lower()
-MQTT_PROCESSING_TIMEOUT_SECONDS = _get_int("MQTT_PROCESSING_TIMEOUT_SECONDS", 90)
+MQTT_PROCESSING_TIMEOUT_SECONDS = _get_int("MQTT_PROCESSING_TIMEOUT_SECONDS", 120)
 MQTT_QUEUE_WARN_SIZE = _get_int("MQTT_QUEUE_WARN_SIZE", max(10, int(QUEUE_MAXSIZE * 0.7)))
 MQTT_QUEUE_LOG_INTERVAL_SECONDS = _get_int("MQTT_QUEUE_LOG_INTERVAL_SECONDS", 30)
 MQTT_MAX_PAYLOAD_BYTES = _get_int("MQTT_MAX_PAYLOAD_BYTES", 16384)
@@ -118,18 +120,21 @@ MQTT_DUPLICATE_WINDOW_SECONDS = _get_int("MQTT_DUPLICATE_WINDOW_SECONDS", 10)
 # =========================
 # Crop defaults for enriched RAG request
 # =========================
-DEFAULT_CROP = os.getenv("DEFAULT_CROP", "cabai")
-DEFAULT_GROWTH_STAGE = os.getenv("DEFAULT_GROWTH_STAGE", "vegetatif")
+# Satu sumber dengan app.config.settings agar default tidak saling berbeda.
+DEFAULT_CROP = settings.default_crop
+DEFAULT_GROWTH_STAGE = settings.default_growth_stage
 DEFAULT_FIELD_ID = os.getenv("DEFAULT_FIELD_ID", "lahan_1")
 DEFAULT_BLOCK_ID = os.getenv("DEFAULT_BLOCK_ID", "blok_a")
 
 # =========================
 # RAG output behaviour
 # =========================
-RAG_MAX_ANSWER_TOKENS = _get_int("RAG_MAX_ANSWER_TOKENS", 1200)
-RAG_TEMPERATURE = _get_float("RAG_TEMPERATURE", 0.2)
-RAG_LANGUAGE = os.getenv("RAG_LANGUAGE", "id")
-RAG_ANSWER_STYLE = os.getenv("RAG_ANSWER_STYLE", "detail_terstruktur")
+# Nilai ini dibaca sekali di app.config.settings. Nama konstanta dipertahankan
+# agar import lama di mqtt_processor tetap berjalan.
+RAG_MAX_ANSWER_TOKENS = settings.rag_max_answer_tokens
+RAG_TEMPERATURE = settings.rag_temperature
+RAG_LANGUAGE = settings.rag_language
+RAG_ANSWER_STYLE = settings.rag_answer_style
 
 # =========================
 # Optional latest JSON file output for dashboard/debugging

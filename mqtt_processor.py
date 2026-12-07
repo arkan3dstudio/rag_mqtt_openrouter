@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -15,6 +16,7 @@ from uuid import uuid4
 from app.config import settings
 from app.openrouter_client import OpenRouterClient
 from app.rag_service import RAGService
+from app.retriever import suppress_near_duplicates
 from mqtt_config import (
     DEFAULT_CROP,
     DEFAULT_GROWTH_STAGE,
@@ -88,7 +90,16 @@ def record_request_event(
             "stage": stage,
             "detail": detail or {},
         }
-        with (output_dir / "request_audit.jsonl").open("a", encoding="utf-8") as file:
+        audit_path = output_dir / "request_audit.jsonl"
+        max_bytes = int(_setting_value("audit_log_max_bytes", 5_000_000) or 0)
+        if max_bytes > 0:
+            try:
+                if audit_path.stat().st_size >= max_bytes:
+                    # Satu generasi cadangan cukup untuk debug tanpa memenuhi disk VPS.
+                    audit_path.replace(audit_path.with_name(audit_path.name + ".1"))
+            except FileNotFoundError:
+                pass
+        with audit_path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
     except Exception as exc:
         logger.debug("Failed writing request audit event: %s", exc)
@@ -256,6 +267,34 @@ ALLOWED_GROWTH_STAGES = {
     "pematangan",
 }
 
+# UI/Kodular sering mengirim label tampilan ("Awal Tanam", "awal-tanam").
+# Tanpa normalisasi, fase dianggap tidak dikenal sehingga multiplier hara,
+# fokus fase, dan aturan kelembapan padi fase awal tidak berlaku.
+GROWTH_STAGE_ALIASES = {
+    "awal": "awal_tanam",
+    "tanam": "awal_tanam",
+    "persiapan_tanam": "awal_tanam",
+    "semai": "awal_tanam",
+    "persemaian": "awal_tanam",
+    "pertumbuhan_daun_batang": "vegetatif",
+    "pertumbuhan_daun/batang": "vegetatif",
+    "vegetative": "vegetatif",
+    "anakan": "vegetatif",
+    "bunga": "pembungaan",
+    "berbunga": "pembungaan",
+    "flowering": "pembungaan",
+    "buah": "pembuahan",
+    "berbuah": "pembuahan",
+    "pengisian_bulir": "pembuahan",
+    "pembentukan_buah/bulir/umbi": "pembuahan",
+    "pembentukan_buah_bulir_umbi": "pembuahan",
+    "matang": "pematangan",
+    "panen": "pematangan",
+    "menjelang_panen": "pematangan",
+    "pematangan_/_menjelang_panen": "pematangan",
+    "pematangan_menjelang_panen": "pematangan",
+}
+
 # Nilai ini tetap rule awal. Threshold produksi harus dikalibrasi dengan:
 # 1) vendor sensor 8-in-1,
 # 2) hasil uji tanah lokal,
@@ -396,7 +435,9 @@ ISSUE_TERMS = {
     ("phosphorus", "sangat_tinggi"): "fosfor sangat tinggi hindari pupuk P SP-36 TSP fosfat berlebih",
     ("potassium", "tinggi"): "kalium tinggi pupuk K KCl berlebih keseimbangan hara",
     ("potassium", "sangat_tinggi"): "kalium sangat tinggi hindari KCl pemupukan K berlebih",
-    ("nitrogen", "rendah"): "nitrogen rendah urea pemupukan N bertahap fase vegetatif",
+    ("nitrogen", "rendah"): "nitrogen rendah urea pemupukan N bertahap fase vegetatif bagan warna daun BWD takaran urea kg/ha",
+    ("phosphorus", "rendah"): "fosfor rendah pupuk SP-36 rekomendasi status hara P takaran kg/ha",
+    ("potassium", "rendah"): "kalium rendah pupuk KCl rekomendasi status hara K takaran kg/ha",
     ("nitrogen", "tinggi"): "nitrogen tinggi urea berlebih pertumbuhan vegetatif berlebihan",
     ("ph", "sangat_asam"): "pH tanah sangat asam pengapuran dolomit toksisitas aluminium",
     ("ph", "asam"): "pH tanah asam pengapuran dolomit ketersediaan hara",
@@ -621,6 +662,54 @@ def _action_direction(parameter: str, item: Dict[str, Any]) -> str:
     )
 
 
+def build_dose_policy(rag_request: Dict[str, Any]) -> Dict[str, Any]:
+    """Kebijakan dosis yang jujur dan bergantung pada data yang benar-benar tersedia.
+
+    Dosis ACUAN per hektar boleh dijabarkan bila tertulis di dokumen sumber.
+    Dosis FINAL per petak tetap butuh data yang belum dikirim payload. Daftar
+    kekurangan dihitung dari payload & .env, bukan teks tetap: sensor yang sudah
+    dikalibrasi tidak lagi disebut sebagai kekurangan.
+    """
+    context = rag_request.get("crop_context") or {}
+    validation = (rag_request.get("data_quality") or {}).get("validation_status") or {}
+    missing: list[str] = []
+    if not validation.get("sensor_validation_confirmed"):
+        missing.append("konfirmasi kalibrasi sensor")
+    if not validation.get("soil_test_confirmed"):
+        missing.append("hasil uji tanah PUTS/laboratorium")
+    if not context.get("area_m2"):
+        missing.append("luas lahan")
+    if not context.get("variety"):
+        missing.append("varietas")
+    if not context.get("planting_date"):
+        missing.append("tanggal tanam/umur tanaman")
+    basis_note = (
+        "Status hara pada sistem ini berasal dari pembacaan sensor yang diklasifikasikan rule internal, "
+        "sedangkan tabel dosis di dokumen umumnya disusun berdasarkan status hasil uji tanah (PUTS/lab); "
+        "karena itu dosis dokumen dipakai sebagai acuan pendekatan."
+    )
+    if missing:
+        text = (
+            "Dosis acuan per hektar boleh disebut bila tertulis di dokumen sumber. "
+            f"Dosis final per petak belum dapat ditetapkan karena belum tersedia: {', '.join(missing)}. "
+            + basis_note
+        )
+    else:
+        text = "Dosis acuan per hektar dari dokumen dapat dipakai bersama data lahan yang sudah lengkap. " + basis_note
+    return {"text": text, "missing": missing, "basis_note": basis_note}
+
+
+def _telemetry_unsupported_numbers(llm_obj: Dict[str, Any], selected_context: str, llm_question: str) -> list[str]:
+    """Angka di jawaban telemetry yang tidak ada di dokumen konteks maupun prompt (sensor/rule engine)."""
+    rag_answer = llm_obj.get("rag_answer") if isinstance(llm_obj.get("rag_answer"), dict) else {}
+    claimed = " ".join(
+        [str(rag_answer.get("human_readable_answer") or "")]
+        + [str(item) for item in (rag_answer.get("reference_based_notes") or [])]
+        + [str(item) for item in (llm_obj.get("recommendation_notes") or [])]
+    )
+    return _chat_unsupported_numeric_claims(claimed, f"{selected_context}\n{llm_question}")
+
+
 def build_agronomic_diagnosis(rag_request: Dict[str, Any], rule_analysis: Dict[str, Any]) -> Dict[str, Any]:
     """Diagnosis deterministik agar sistem lebih fokus pada agronomi, bukan sekadar template RAG."""
     crop = rag_request.get("crop_context", {}).get("crop", "unknown")
@@ -711,7 +800,7 @@ def build_agronomic_diagnosis(rag_request: Dict[str, Any], rule_analysis: Dict[s
         },
         "immediate_actions": _unique_strings(immediate_actions),
         "monitoring_plan": monitoring_plan,
-        "dose_policy": "Tidak memberikan dosis pupuk pasti sebelum satuan sensor, luas lahan, umur tanaman, varietas, riwayat pemupukan, dan validasi uji tanah tersedia.",
+        "dose_policy": build_dose_policy(rag_request)["text"],
     }
 
 # ==========================================================
@@ -742,6 +831,14 @@ def normalize_crop_name(value: Any, default: str | None = None) -> str:
     raw = raw.replace("-", "_").replace(" ", "_")
     raw = re.sub(r"_+", "_", raw).strip("_")
     return CROP_ALIASES.get(raw, raw)
+
+
+def normalize_growth_stage(value: Any, default: str | None = None) -> str:
+    """Normalisasi fase tanam dari label UI/payload ke nama internal backend."""
+    raw = str(value or default or "").strip().lower()
+    raw = raw.replace("-", "_").replace(" ", "_")
+    raw = re.sub(r"_+", "_", raw).strip("_")
+    return GROWTH_STAGE_ALIASES.get(raw, raw)
 
 
 def normalize_humidity_type(payload: Dict[str, Any] | None = None, default: str = "soil") -> str:
@@ -864,10 +961,23 @@ def validate_telemetry(payload: Dict[str, Any]) -> list[str]:
     humidity = _to_float_alias(payload, "humidity")
     if not (0 <= humidity <= 100):
         raise ValueError("Nilai humidity tidak valid. Rentang valid 0 sampai 100%.")
+    if humidity in {0.0, 100.0}:
+        warnings.append(
+            "Kelembapan berada tepat di batas sensor (0%/100%). "
+            "Stabilkan probe dan ulangi pembacaan sebelum keputusan lapang."
+        )
 
     ph = _to_float_alias(payload, "ph")
-    if not (0 <= ph <= 14):
-        raise ValueError("Nilai pH tidak valid. Rentang fisik pH adalah 0 sampai 14.")
+    if not (0 < ph <= 14):
+        raise ValueError(
+            "SENSOR_DATA_INVALID: pH harus lebih besar dari 0. "
+            "Nilai 0 biasanya menunjukkan probe belum membaca atau data sensor tidak valid."
+        )
+    if ph < 2.5 or ph > 10.5:
+        warnings.append(
+            "Nilai pH sangat ekstrem untuk pembacaan tanah lapang. "
+            "Ulangi pengukuran dan cek kalibrasi probe."
+        )
 
     ec = _to_float_alias(payload, "ec")
     if ec < 0:
@@ -875,8 +985,10 @@ def validate_telemetry(payload: Dict[str, Any]) -> list[str]:
     if ec > 20000:
         warnings.append("Nilai EC sangat tinggi. Cek satuan sensor, kualitas probe, dan kalibrasi.")
 
+    nutrient_values: Dict[str, float] = {}
     for field in ["nitrogen", "phosphorus", "potassium", "fertility"]:
         value = _to_float_alias(payload, field)
+        nutrient_values[field] = value
         if value < 0:
             raise ValueError(f"Nilai {field} tidak valid karena negatif.")
         if field != "fertility" and value > 5000:
@@ -884,8 +996,28 @@ def validate_telemetry(payload: Dict[str, Any]) -> list[str]:
         if field == "fertility" and value > 5000:
             warnings.append("Nilai fertility sangat tinggi. Cek skala index dari vendor sensor.")
 
+    conductivity_and_nutrients = {
+        "ec": ec,
+        **nutrient_values,
+    }
+    zero_parameters = [
+        field
+        for field, value in conductivity_and_nutrients.items()
+        if math.isclose(value, 0.0, abs_tol=1e-9)
+    ]
+    if len(zero_parameters) == len(conductivity_and_nutrients):
+        raise ValueError(
+            "SENSOR_DATA_INVALID: EC, N, P, K, dan fertility semuanya bernilai 0. "
+            "Stabilkan probe, cek koneksi sensor, lalu kirim telemetry baru."
+        )
+    if len(zero_parameters) >= 3:
+        warnings.append(
+            "Beberapa parameter sensor bernilai 0 "
+            f"({', '.join(zero_parameters)}). Ulangi pembacaan untuk memastikan probe sudah stabil."
+        )
+
     crop = normalize_crop_name(payload.get("crop") or payload.get("tanaman"))
-    growth_stage = str(payload.get("growth_stage") or payload.get("fase") or "").strip().lower()
+    growth_stage = normalize_growth_stage(payload.get("growth_stage") or payload.get("fase"))
 
     if not crop:
         raise ValueError("Field wajib tidak ada: crop")
@@ -1015,7 +1147,12 @@ def classify_temperature(value: float, crop: str | None = None, growth_stage: st
     return _analysis_item(value, "C", "sangat_tinggi", "Suhu sangat tinggi dan berisiko menyebabkan stres tanaman.", "Cek ulang sensor dan lakukan tindakan mitigasi panas/air bila kondisi lapangan sesuai.", "high")
 
 
-def classify_humidity(value: float, humidity_type: str = "soil") -> Dict[str, Any]:
+def classify_humidity(
+    value: float,
+    humidity_type: str = "soil",
+    crop: str | None = None,
+    growth_stage: str | None = None,
+) -> Dict[str, Any]:
     """Klasifikasi humidity sebagai soil moisture / kelembapan tanah.
 
     Parameter `humidity_type` dipertahankan untuk backward compatibility, tetapi
@@ -1046,6 +1183,15 @@ def classify_humidity(value: float, humidity_type: str = "soil") -> Dict[str, An
             "cukup_lembap",
             "Kelembapan tanah cukup lembap dan umumnya masih aman untuk banyak kondisi budidaya.",
             "Pantau agar tanah tidak terlalu basah, terutama pada tanaman rentan penyakit akar atau kondisi drainase buruk.",
+            "low",
+        )
+    if crop == "padi" and growth_stage in {"awal_tanam", "vegetatif"} and value < 95:
+        return _analysis_item(
+            value,
+            "%",
+            "cukup_lembap",
+            "Kelembapan tanah tinggi masih dapat sesuai untuk padi fase awal/vegetatif, tergantung sistem sawah dan tinggi genangan.",
+            "Konfirmasi kondisi petakan dan tinggi genangan; lakukan perbaikan drainase hanya bila ada genangan yang tidak terkendali atau gangguan akar.",
             "low",
         )
     return _analysis_item(
@@ -1087,14 +1233,133 @@ def classify_ph(value: float, crop: str, growth_stage: str, rule: dict[str, Any]
     return _analysis_item(value, "pH", "basa_kuat", "pH sangat basa dan dapat mengganggu ketersediaan beberapa hara.", "Cek ulang sensor dan lakukan strategi koreksi pH berbasis rekomendasi lokal.", "high")
 
 
+def _nutrient_threshold_tolerance_percent() -> float:
+    try:
+        value = float(_setting_value("nutrient_threshold_tolerance_percent", 5.0))
+    except Exception:
+        value = 5.0
+    return max(0.0, min(value, 25.0))
+
+
+def _with_nutrient_classification_context(
+    item: Dict[str, Any],
+    *,
+    nutrient: str,
+    thresholds: dict[str, float],
+    tolerance_percent: float,
+    borderline_between: str | None = None,
+    boundary_value: float | None = None,
+) -> Dict[str, Any]:
+    item.update({
+        "classification_basis": "rule_internal_with_sensor_tolerance",
+        "nutrient": nutrient,
+        "threshold_low": thresholds["low"],
+        "threshold_adequate": thresholds["adequate"],
+        "threshold_high": thresholds["high"],
+        "threshold_tolerance_percent": tolerance_percent,
+        "borderline": bool(borderline_between),
+        "borderline_between": borderline_between,
+        "boundary_value": boundary_value,
+    })
+    return item
+
+
 def _classify_nutrient(value: float, unit: str, nutrient: str, thresholds: dict[str, float], interpretation_name: str, low_reco: str, high_reco: str) -> Dict[str, Any]:
-    if value < thresholds["low"]:
-        return _analysis_item(value, unit, "rendah", f"{interpretation_name} relatif rendah berdasarkan rule awal sensor.", low_reco, "medium")
-    if value < thresholds["adequate"]:
-        return _analysis_item(value, unit, "cukup", f"{interpretation_name} berada pada kisaran cukup berdasarkan rule awal sensor.", "Pertahankan pemantauan dan hindari pemupukan berlebihan.", "low")
-    if value < thresholds["high"]:
-        return _analysis_item(value, unit, "tinggi", f"{interpretation_name} relatif tinggi berdasarkan rule awal sensor.", high_reco, "medium")
-    return _analysis_item(value, unit, "sangat_tinggi", f"{interpretation_name} sangat tinggi berdasarkan rule awal sensor.", high_reco, "high")
+    low = float(thresholds["low"])
+    adequate = float(thresholds["adequate"])
+    high = float(thresholds["high"])
+    if not (0 <= low < adequate < high):
+        raise ValueError(f"Threshold {nutrient} harus berurutan: low < adequate < high.")
+
+    tolerance_percent = _nutrient_threshold_tolerance_percent()
+    tolerance_ratio = tolerance_percent / 100.0
+    low_cutoff = low * (1.0 - tolerance_ratio)
+    adequate_cutoff = adequate * (1.0 + tolerance_ratio)
+    high_cutoff = high * (1.0 + tolerance_ratio)
+
+    if value < low_cutoff:
+        item = _analysis_item(
+            value,
+            unit,
+            "rendah",
+            f"{interpretation_name} relatif rendah berdasarkan rule internal dengan toleransi sensor {tolerance_percent:g}%.",
+            low_reco,
+            "medium",
+        )
+        return _with_nutrient_classification_context(
+            item,
+            nutrient=nutrient,
+            thresholds=thresholds,
+            tolerance_percent=tolerance_percent,
+        )
+
+    if value <= adequate_cutoff:
+        borderline_between: str | None = None
+        boundary_value: float | None = None
+        if value < low:
+            borderline_between = "rendah_cukup"
+            boundary_value = low
+        elif value >= adequate:
+            borderline_between = "cukup_tinggi"
+            boundary_value = adequate
+
+        if borderline_between:
+            interpretation = (
+                f"{interpretation_name} berada di zona toleransi {tolerance_percent:g}% sekitar batas "
+                f"{borderline_between.replace('_', '-')} {boundary_value:g} {unit} menurut rule internal; "
+                "status dipertahankan cukup sampai pembacaan ulang."
+            )
+            recommendation = (
+                "Ulangi pembacaan pada titik yang sama sebelum mengubah pemupukan dan hindari aplikasi berlebihan."
+            )
+        else:
+            interpretation = f"{interpretation_name} berada pada kisaran cukup berdasarkan rule internal."
+            recommendation = "Pertahankan pemantauan dan hindari pemupukan berlebihan."
+
+        item = _analysis_item(value, unit, "cukup", interpretation, recommendation, "low")
+        return _with_nutrient_classification_context(
+            item,
+            nutrient=nutrient,
+            thresholds=thresholds,
+            tolerance_percent=tolerance_percent,
+            borderline_between=borderline_between,
+            boundary_value=boundary_value,
+        )
+
+    if value <= high_cutoff:
+        borderline_between = "tinggi_sangat_tinggi" if value >= high else None
+        if borderline_between:
+            interpretation = (
+                f"{interpretation_name} berada di zona toleransi {tolerance_percent:g}% sekitar batas "
+                f"tinggi-sangat tinggi {high:g} {unit} menurut rule internal; status dipertahankan tinggi "
+                "sampai pembacaan ulang."
+            )
+        else:
+            interpretation = f"{interpretation_name} relatif tinggi berdasarkan rule internal."
+        item = _analysis_item(value, unit, "tinggi", interpretation, high_reco, "medium")
+        return _with_nutrient_classification_context(
+            item,
+            nutrient=nutrient,
+            thresholds=thresholds,
+            tolerance_percent=tolerance_percent,
+            borderline_between=borderline_between,
+            boundary_value=high if borderline_between else None,
+        )
+
+    item = _analysis_item(
+        value,
+        unit,
+        "sangat_tinggi",
+        f"{interpretation_name} sangat tinggi berdasarkan rule internal dengan toleransi sensor {tolerance_percent:g}%.",
+        high_reco,
+        "high",
+    )
+    return _with_nutrient_classification_context(
+        item,
+        nutrient=nutrient,
+        thresholds=thresholds,
+        tolerance_percent=tolerance_percent,
+    )
 
 
 def classify_nitrogen(value: float, rule: dict[str, Any]) -> Dict[str, Any]:
@@ -1148,7 +1413,12 @@ def build_parameter_analysis(sensor: Dict[str, Any], crop: str, growth_stage: st
     rule = resolve_crop_stage_rule(crop, growth_stage)
     return {
         "temperature": classify_temperature(sensor["temperature"], crop, growth_stage),
-        "humidity": classify_humidity(sensor["humidity"], humidity_type=humidity_type),
+        "humidity": classify_humidity(
+            sensor["humidity"],
+            humidity_type=humidity_type,
+            crop=crop,
+            growth_stage=growth_stage,
+        ),
         "ec": classify_ec(sensor["ec"], rule),
         "ph": classify_ph(sensor["ph"], crop, growth_stage, rule),
         "nitrogen": classify_nitrogen(sensor["nitrogen"], rule),
@@ -1516,7 +1786,7 @@ def build_soil_rag_request(
     sensor = normalize_sensor_payload(payload, topic_device_id=device_id)
 
     crop = normalize_crop_name(payload.get("crop") or payload.get("tanaman"), default=DEFAULT_CROP)
-    growth_stage = str(payload.get("growth_stage") or payload.get("fase") or DEFAULT_GROWTH_STAGE).strip().lower()
+    growth_stage = normalize_growth_stage(payload.get("growth_stage") or payload.get("fase"), default=DEFAULT_GROWTH_STAGE)
     validation_status = build_field_validation_status(payload)
 
     return {
@@ -1683,24 +1953,39 @@ def build_llm_question(rag_request: Dict[str, Any], rule_analysis: Dict[str, Any
             "Gunakan bahasa natural seperti asisten lapangan: jelas, singkat, dan tidak bertele-tele.",
             "Jangan mengubah angka sensor.",
             "Jangan mengubah status rule_engine; gunakan sebagai dasar.",
-            "Jangan memberi dosis pupuk pasti jika luas lahan, satuan sensor, umur tanaman, varietas, dan fase tanaman belum lengkap.",
-            "Bahas isu medium/high paling penting di human_readable_answer, gabungkan isu sejenis bila terlalu banyak.",
+            "Jika konteks dokumen memuat acuan dosis pupuk (mis. kg/ha) yang relevan dengan komoditas, fase, dan status hara, jabarkan angka itu lengkap dengan syarat yang tertulis di dokumen dan ID sumbernya, serta sebut sebagai 'dosis acuan dokumen'.",
+            "Jangan menghitung, menginterpolasi, atau mengarang dosis yang tidak tertulis di dokumen; bila dokumen tidak memuat dosis yang relevan, tulis di document_gap.",
+            "Bila tabel dosis dokumen memakai kategori atau satuan yang berbeda dari sensor (mis. status uji tanah mg/100 g ekstrak HCl 25%), jabarkan baris-baris tabel yang relevan apa adanya dan jangan memilihkan satu baris berdasarkan angka sensor.",
+            "Jelaskan dengan jujur bahwa status hara berasal dari sensor (rule internal), sedangkan tabel dosis dokumen umumnya berbasis uji tanah, sehingga dosis dokumen adalah acuan pendekatan.",
+            "Data yang belum tersedia untuk dosis final per petak: lihat kebijakan_dosis.belum_tersedia; jangan menyebut kalibrasi sensor sebagai kekurangan bila tidak tercantum di sana.",
+            "Bahas maksimal dua isu medium/high paling penting; jangan mengulang parameter normal yang tidak diperlukan.",
             "Parameter humidity pada input_sensor adalah soil moisture / kelembapan tanah.",
             "Jangan menambahkan field tambahan untuk jenis kelembapan di output JSON.",
             "Boleh menyebut humidity sebagai kelembapan tanah atau soil moisture.",
-            "Sebutkan parameter yang baik/cukup hanya jika penting untuk konteks.",
+            "Sebutkan parameter yang baik/cukup hanya jika penting untuk menjawab isu utama.",
             "Jika konteks dokumen tidak cukup relevan, nyatakan keterbatasan referensi dan gunakan rule engine sebagai analisis awal.",
-            "Utamakan diagnosis singkat, tindakan awal, dan monitoring; jangan membuat kalimat generik.",
-            "human_readable_answer maksimal 4 kalimat pendek.",
-            "recommendation_notes maksimal 3 item pendek.",
+            "Utamakan diagnosis singkat dan satu tindakan awal; jangan menyalin stage_focus generik bila tidak terkait isu utama.",
+            "Semua klaim dari dokumen wajib didukung grounding_source_ids yang tersedia pada header konteks seperti S1 atau S2.",
+            "Jika menyebut klasifikasi N/P/K, tulis bahwa klasifikasi tersebut berasal dari rule internal, bukan dari dokumen.",
+            "Jangan menyimpulkan fertility index sebagai kesuburan tanah universal; sebut sebagai indeks vendor/rule internal.",
+            "human_readable_answer 3-5 kalimat utuh: (1) kondisi lahan dari sensor, (2) penjelasan agronominya menurut dokumen, (3) tindakan yang disarankan dokumen, (4) batasan/hal yang perlu divalidasi.",
+            "Semua penjelasan dan saran wajib berasal dari konteks dokumen; jangan memakai pengetahuan umum model di luar dokumen.",
+            "Jika dokumen tidak membahas sebagian isu (mis. tidak ada dosis, tidak ada penjelasan untuk parameter tertentu), tulis secara jelas di document_gap; jangan menutupinya dengan kalimat umum.",
+            "reference_based_notes dan recommendation_notes masing-masing 2-4 item spesifik tanpa pengulangan.",
             "Jika P/K/N sudah tinggi, jangan menyarankan tambahan pupuk unsur tersebut kecuali hanya sebagai validasi/monitoring.",
         ],
         "schema_output": {
             "rag_answer": {
-                "human_readable_answer": "string natural 2-4 kalimat pendek",
-                "reference_based_notes": ["string"]
+                "human_readable_answer": "string natural 3-5 kalimat",
+                "reference_based_notes": ["string"],
+                "grounding_source_ids": ["S1"],
+                "document_gap": "string; kosong bila dokumen sudah mencakup semua isu"
             },
             "recommendation_notes": ["string"]
+        },
+        "kebijakan_dosis": {
+            "aturan": build_dose_policy(rag_request)["text"],
+            "belum_tersedia": build_dose_policy(rag_request)["missing"],
         },
         "wajib_bahas": {
             "isu_medium_high": required_issues,
@@ -1714,7 +1999,20 @@ def build_llm_question(rag_request: Dict[str, Any], rule_analysis: Dict[str, Any
             "crop_context": rag_request["crop_context"],
             "input_sensor": rag_request["input_sensor"],
             "data_quality": rag_request["data_quality"],
-            "rule_engine_result": rule_analysis,
+            # soil_condition, npk_analysis, dan agronomic_diagnosis sudah ada di
+            # wajib_bahas. Mengirim ulang seluruh rule_analysis menggandakan
+            # ~45% prompt (biaya token + latency LLM) tanpa informasi baru.
+            "parameter_status": {
+                key: {
+                    "value": item.get("value"),
+                    "unit": item.get("unit"),
+                    "status": item.get("status"),
+                    "priority": item.get("priority"),
+                }
+                for key, item in pa.items()
+                if isinstance(item, dict)
+            },
+            "risk_assessment": rule_analysis.get("risk_assessment", {}),
             "output_focus": "diagnosis agronomi, faktor pembatas, tindakan aman, monitoring, dan keterbatasan dosis",
         },
     }
@@ -1735,14 +2033,24 @@ Parameter humidity adalah soil moisture / kelembapan tanah. Jangan menambahkan f
 Sebutkan parameter yang sudah normal/cukup hanya jika perlu.
 Fokuskan jawaban pada diagnosis faktor pembatas, strategi hara, dan monitoring lapang.
 Jangan menyarankan penambahan pupuk pada unsur yang statusnya tinggi/sangat_tinggi.
+Bila dokumen memuat acuan dosis yang relevan, jabarkan sebagai "dosis acuan dokumen" lengkap dengan syarat dan ID sumbernya; jangan mengarang atau menghitung dosis yang tidak tertulis.
 Jika konteks dokumen tidak cukup relevan, tulis keterbatasan referensi secara singkat.
-Gunakan bahasa natural, tidak kaku, maksimal 4 kalimat pendek untuk human_readable_answer.
-Batasi recommendation_notes maksimal 3 item pendek.
+Jangan menyalin fokus fase yang generik bila tidak menjawab isu utama.
+Klasifikasi dan ambang N/P/K berasal dari rule internal; dokumen hanya mendukung arah tindakan agronomi.
+Jangan menganggap fertility index sebagai hasil uji kesuburan tanah universal.
+Gunakan bahasa natural seperti penyuluh pertanian, tidak kaku dan tidak berupa template.
+human_readable_answer 3-5 kalimat: kondisi lahan, penjelasan menurut dokumen, tindakan, dan batasan.
+Semua penjelasan dan saran wajib dari konteks dokumen; jangan memakai pengetahuan umum di luar dokumen.
+Jika dokumen tidak membahas sebagian isu, jelaskan kekurangannya di document_gap secara spesifik.
+Isi reference_based_notes dan recommendation_notes masing-masing 2-4 item spesifik tanpa pengulangan.
+Isi grounding_source_ids hanya dengan ID konteks seperti S1 atau S2 yang benar-benar mendukung jawaban.
 Output wajib persis memiliki struktur:
 {
   "rag_answer": {
     "human_readable_answer": "...",
-    "reference_based_notes": ["..."]
+    "reference_based_notes": ["..."],
+    "grounding_source_ids": ["S1"],
+    "document_gap": "..."
   },
   "recommendation_notes": ["..."]
 }
@@ -1778,7 +2086,29 @@ def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def validate_llm_payload(obj: Dict[str, Any]) -> tuple[bool, str | None]:
+def _notes_max_items() -> int:
+    return max(1, int(_setting_value("rag_notes_max_items", 4)))
+
+
+def _limit_rag_text(text: Any, max_chars: int | None = None, max_sentences: int | None = None) -> str:
+    max_chars = int(max_chars or _setting_value("rag_answer_max_chars", 1000))
+    max_sentences = int(max_sentences or _setting_value("rag_answer_max_sentences", 5))
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not normalized:
+        return ""
+    sentences = [item.strip() for item in re.split(r"(?<=[.!?])\s+", normalized) if item.strip()]
+    limited = " ".join(sentences[:max_sentences]) if sentences else normalized
+    if len(limited) > max_chars:
+        limited = limited[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:") + "."
+    return limited
+
+
+def validate_llm_payload(
+    obj: Dict[str, Any],
+    *,
+    allowed_source_ids: Iterable[str] | None = None,
+    require_grounding: bool = False,
+) -> tuple[bool, str | None]:
     rag_answer = obj.get("rag_answer")
     if not isinstance(rag_answer, dict):
         return False, "Field rag_answer harus object."
@@ -1794,6 +2124,26 @@ def validate_llm_payload(obj: Dict[str, Any]) -> tuple[bool, str | None]:
     for idx, item in enumerate(reference_notes):
         if not isinstance(item, str):
             return False, f"Item reference_based_notes[{idx}] harus string."
+
+    grounding_source_ids = rag_answer.get("grounding_source_ids")
+    if not isinstance(grounding_source_ids, list):
+        return False, "Field rag_answer.grounding_source_ids harus list."
+    allowed_ids = {str(item).strip() for item in (allowed_source_ids or []) if str(item).strip()}
+    valid_ids: list[str] = []
+    for idx, item in enumerate(grounding_source_ids):
+        if not isinstance(item, str):
+            return False, f"Item grounding_source_ids[{idx}] harus string."
+        source_id = item.strip()
+        if allowed_ids and source_id not in allowed_ids:
+            return False, f"grounding_source_ids memuat ID yang tidak tersedia: {source_id}."
+        if source_id and source_id not in valid_ids:
+            valid_ids.append(source_id)
+    if require_grounding and not valid_ids:
+        return False, "Jawaban RAG wajib menyertakan grounding_source_ids yang valid."
+
+    document_gap = rag_answer.get("document_gap")
+    if document_gap is not None and not isinstance(document_gap, str):
+        return False, "Field rag_answer.document_gap harus string."
 
     recommendation_notes = obj.get("recommendation_notes")
     if not isinstance(recommendation_notes, list):
@@ -1811,34 +2161,42 @@ def build_rule_based_human_answer(rag_request: Dict[str, Any], rule_analysis: Di
     growth_stage = rag_request["crop_context"]["growth_stage"]
     pa = rule_analysis["parameter_analysis"]
     soil = rule_analysis["soil_condition"]
-    npk = rule_analysis["npk_analysis"]
     diagnosis = rule_analysis.get("agronomic_diagnosis", {})
-    limiting = diagnosis.get("limiting_factors", [])[:3]
+    limiting = diagnosis.get("limiting_factors", [])[:2]
+    borderline = [
+        (key, item)
+        for key, item in pa.items()
+        if isinstance(item, dict) and item.get("borderline")
+    ]
 
     if limiting:
         limiting_text = "; ".join(
             f"{item.get('parameter')} {item.get('status')} ({item.get('value')} {item.get('unit')})"
             for item in limiting
         )
-        action_text = "; ".join(diagnosis.get("immediate_actions", [])[:3])
-    else:
-        limiting_text = "tidak ada faktor pembatas medium/high dari rule engine"
-        action_text = "lanjutkan monitoring berkala dan cocokkan data sensor dengan kondisi visual tanaman"
+        action_text = "; ".join(diagnosis.get("immediate_actions", [])[:2])
+        return (
+            f"Untuk {crop} fase {growth_stage}, isu utama menurut rule internal adalah {limiting_text}. "
+            f"Tindakan awal: {action_text}; ulangi pengukuran dan validasi lapang sebelum menentukan dosis."
+        )
 
-    normal_parts = []
-    for key in ["temperature", "humidity", "ec", "ph", "nitrogen", "phosphorus", "potassium", "fertility"]:
-        status = pa.get(key, {}).get("status")
-        if _agronomic_severity(status) <= 1:
-            normal_parts.append(f"{key} {status}")
-    normal_text = ", ".join(normal_parts[:4]) if normal_parts else "belum ada parameter yang benar-benar bebas catatan"
+    borderline_text = ""
+    if borderline:
+        parameter_labels = {
+            "nitrogen": "nitrogen",
+            "phosphorus": "fosfor",
+            "potassium": "kalium",
+        }
+        borderline_text = "; catatan batas: " + "; ".join(
+            f"{parameter_labels.get(key, key)} {item.get('value')} {item.get('unit')} dekat kategori "
+            f"{str(item.get('borderline_between') or '').replace('_', '-')}"
+            for key, item in borderline[:2]
+        )
 
     return (
-        f"Analisis agronomi awal untuk tanaman {crop} fase {growth_stage} menunjukkan status keseluruhan {soil['overall_status']}. "
-        f"Faktor pembatas utama adalah {limiting_text}. "
-        f"Ringkasan NPK: N {pa['nitrogen']['status']}, P {pa['phosphorus']['status']}, K {pa['potassium']['status']}; {npk['recommendation']} "
-        f"Parameter yang relatif aman/cukup: {normal_text}. "
-        f"Arah tindakan aman: {action_text}. "
-        "Dosis pupuk spesifik belum diberikan karena harus menunggu validasi satuan sensor, luas lahan, umur tanaman, varietas, riwayat pemupukan, dan/atau uji tanah."
+        f"Kondisi {crop} fase {growth_stage} tergolong {soil['overall_status']} menurut rule internal; "
+        f"N {pa['nitrogen']['status']}, P {pa['phosphorus']['status']}, dan K {pa['potassium']['status']}"
+        f"{borderline_text}. Lanjutkan pemantauan dan ulangi pembacaan sebelum mengubah pemupukan."
     )
 
 
@@ -1966,7 +2324,15 @@ def build_farmer_summary(rag_request: Dict[str, Any], rule_analysis: Dict[str, A
 
     simple_actions.append("Cek ulang data tanah sebelum pemupukan berikutnya.")
     simple_actions.append("Validasi hasil sensor dengan kondisi lapang atau uji tanah bila tersedia.")
-    simple_actions.append("Tambahkan kompos atau bahan organik bila tersedia.")
+    fertility_status = str((pa.get("fertility") or {}).get("status") or "")
+    nutrients_are_excessive = any(
+        status in {"tinggi", "sangat_tinggi"}
+        for status in {n_status, p_status, k_status}
+    )
+    if fertility_status in {"rendah", "sedang"} and ec_status not in {"tinggi", "sangat_tinggi"} and not nutrients_are_excessive:
+        simple_actions.append(
+            "Evaluasi kebutuhan kompos atau bahan organik setelah memastikan EC dan riwayat pemupukan."
+        )
 
     unique_actions: list[str] = []
     for action in simple_actions:
@@ -2352,6 +2718,18 @@ def _get_score(item: Any) -> float:
         return 0.0
 
 
+def _top_base_score(retrieved: list[Any]) -> float | None:
+    """Best lexical (cosine) score among retrieved items, for the MIN_SCORE gate.
+
+    Retrieval hybrid mengurutkan dengan skor gabungan, sehingga item pertama tidak
+    selalu memiliki cosine tertinggi. Gerbang relevansi menilai apakah ADA bukti
+    yang cukup kuat di konteks, bukan posisi item pertama.
+    """
+    if not retrieved:
+        return None
+    return max(_get_score(item) for item in retrieved)
+
+
 def _infer_metadata_from_source(data: Dict[str, Any]) -> Dict[str, Any]:
     source_text = _stringify([
         data.get("source"),
@@ -2497,6 +2875,15 @@ def _metadata_matches(item: Any, metadata_filters: Dict[str, Any]) -> bool:
 
 
 def _computed_rerank_score(item: Any, metadata_filters: Dict[str, Any]) -> float:
+    data = _item_to_dict(item)
+    for key in ("rerank_score", "rerank", "reranked_score"):
+        try:
+            existing = data.get(key)
+            if existing is not None and math.isfinite(float(existing)):
+                return max(0.0, float(existing))
+        except Exception:
+            pass
+
     score = _get_score(item)
     text = _candidate_text(item)
     metadata = _get_metadata(item)
@@ -2549,13 +2936,24 @@ def _computed_rerank_score(item: Any, metadata_filters: Dict[str, Any]) -> float
     return score
 
 
+def _retrieved_content_key(item: Any) -> str:
+    data = _item_to_dict(item)
+    text = str(data.get("text") or data.get("content") or "")
+    text = re.sub(r"(?im)^(Dokumen|Sumber):[^\n]*\n?", "", text)
+    text = re.sub(r"\s+", " ", text).strip().lower()
+    if text:
+        page = data.get("page_start") or (_get_metadata(item).get("page_start")) or "unknown"
+        return f"page={page}:body={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+    return str(data.get("chunk_id") or data.get("id") or f"{data.get('source')}::{text[:80]}")
+
+
 def dedupe_retrieved(results: list[Any]) -> list[Any]:
+    """Deduplicate repeated query hits and byte-identical source copies."""
     seen: set[str] = set()
     unique: list[Any] = []
 
     for item in results:
-        data = _item_to_dict(item)
-        key = str(data.get("chunk_id") or data.get("id") or f"{data.get('source')}::{data.get('text', '')[:80]}")
+        key = _retrieved_content_key(item)
         if key in seen:
             continue
         seen.add(key)
@@ -2614,7 +3012,8 @@ def retrieve_with_multi_query(service: RAGService, rag_request: Dict[str, Any], 
 
     deduped = dedupe_retrieved(all_results)
     reranked = rerank_retrieved(deduped, metadata_filters)
-    return reranked[:top_k], queries, metadata_filters
+    # Hasil dari beberapa query bisa berisi paragraf hampir sama dari edisi buku berbeda.
+    return suppress_near_duplicates(reranked, top_k), queries, metadata_filters
 
 
 def _normalize_sources_from_items(items: list[Any], metadata_filters: Optional[Dict[str, Any]] = None) -> list[Dict[str, Any]]:
@@ -2631,6 +3030,12 @@ def _normalize_sources_from_items(items: list[Any], metadata_filters: Optional[D
         elif source_type == "paper_riset_asli" or doc_type in {"paper_riset_asli", "paper", "jurnal"}:
             used_for = "evidence pendukung dari paper penelitian"
 
+        excerpt = str(data.get("text") or data.get("content") or "")
+        excerpt = re.sub(r"(?im)^(Dokumen|Sumber|Halaman|Bagian):[^\n]*\n?", "", excerpt)
+        excerpt = re.sub(r"\s+", " ", excerpt).strip()
+        if len(excerpt) > 360:
+            excerpt = excerpt[:360].rsplit(" ", 1)[0].rstrip(" ,;:") + "."
+
         normalized.append(
             {
                 "source_id": idx,
@@ -2643,6 +3048,11 @@ def _normalize_sources_from_items(items: list[Any], metadata_filters: Optional[D
                 "doc_type": doc_type,
                 "authority": metadata.get("authority"),
                 "used_for": used_for,
+                "page_start": data.get("page_start") or metadata.get("page_start"),
+                "page_end": data.get("page_end") or metadata.get("page_end"),
+                "section": data.get("section") or metadata.get("section"),
+                "excerpt": excerpt,
+                "content_sha256": metadata.get("content_sha256"),
             }
         )
     return normalized
@@ -2844,6 +3254,7 @@ def _safe_cached_llm_payload(
 
     rag_answer = payload.get("rag_answer") if isinstance(payload.get("rag_answer"), dict) else {}
     reference_notes = _list_of_strings(rag_answer.get("reference_based_notes"))
+    grounding_source_ids = _unique_preserve(_list_of_strings(rag_answer.get("grounding_source_ids")))
     recommendation_notes = _list_of_strings(payload.get("recommendation_notes"))
 
     reference_notes = _filter_notes_for_current_rule(reference_notes, rule_analysis)
@@ -2859,10 +3270,12 @@ def _safe_cached_llm_payload(
 
     safe_payload = {
         "rag_answer": {
-            "human_readable_answer": sanitize_humidity_wording(human_answer, rag_request),
-            "reference_based_notes": reference_notes,
+            "human_readable_answer": _limit_rag_text(sanitize_humidity_wording(human_answer, rag_request)),
+            "reference_based_notes": reference_notes[:_notes_max_items()],
+            "grounding_source_ids": grounding_source_ids,
+            "document_gap": str(rag_answer.get("document_gap") or "").strip() if sensor_same else "",
         },
-        "recommendation_notes": recommendation_notes,
+        "recommendation_notes": recommendation_notes[:_notes_max_items()],
     }
     return sanitize_llm_payload_for_humidity(safe_payload, rag_request)
 
@@ -2893,13 +3306,20 @@ def sanitize_llm_payload_for_current_rule(
         )
         human_answer = rag_answer.get("human_readable_answer")
         if isinstance(human_answer, str):
-            rag_answer["human_readable_answer"] = sanitize_humidity_wording(human_answer, rag_request)
+            rag_answer["human_readable_answer"] = _limit_rag_text(
+                sanitize_humidity_wording(human_answer, rag_request)
+            )
+        rag_answer["reference_based_notes"] = rag_answer["reference_based_notes"][:_notes_max_items()]
+        rag_answer["document_gap"] = _limit_rag_text(rag_answer.get("document_gap") or "", max_sentences=3)
+        rag_answer["grounding_source_ids"] = _unique_preserve(
+            _list_of_strings(rag_answer.get("grounding_source_ids"))
+        )
         payload["rag_answer"] = rag_answer
 
     payload["recommendation_notes"] = _filter_notes_for_current_rule(
         _list_of_strings(payload.get("recommendation_notes")),
         rule_analysis,
-    )
+    )[:_notes_max_items()]
     return sanitize_llm_payload_for_humidity(payload, rag_request)
 
 
@@ -3057,14 +3477,28 @@ def build_confidence(
 ) -> Dict[str, float]:
     sensor_quality = 1.0
     warnings = rag_request["data_quality"].get("warnings", [])
-    sensor_quality -= min(len(warnings) * 0.08, 0.4)
+    sensor_warnings = [
+        warning
+        for warning in warnings
+        if not str(warning).strip().lower().startswith(("retrieval rag", "relevansi rag"))
+    ]
+    sensor_quality -= min(len(sensor_warnings) * 0.10, 0.5)
 
     if not rag_request["data_quality"].get("is_calibrated", True):
         sensor_quality -= 0.25
 
-    sensor_quality = max(0.0, min(sensor_quality, 1.0))
+    validation_status = rag_request.get("data_quality", {}).get("validation_status") or {}
+    validation_code = str(validation_status.get("status") or "needs_field_validation")
+    validation_factor = {
+        "validated": 1.0,
+        "partially_validated": 0.90,
+        "needs_field_validation": 0.75,
+    }.get(validation_code, 0.80)
+    sensor_quality = max(0.0, min(sensor_quality, 1.0)) * validation_factor
 
-    top_score = _effective_retrieval_score(retrieved[0], metadata_filters) if retrieved else 0.0
+    # Confidence evidence memakai cosine/base score. Bonus rerank hanya untuk
+    # mengurutkan dokumen dan tidak boleh membuat evidence terlihat hampir sempurna.
+    top_score = _top_base_score(retrieved) or 0.0
     reference_score = float(_setting_value("rag_confidence_reference_score", DEFAULT_RAG_CONFIDENCE_REFERENCE_SCORE))
     reference_score = max(reference_score, 1e-6)
     rag_score = min(top_score / reference_score, 1.0)
@@ -3098,21 +3532,14 @@ def build_confidence(
     # Rule engine deterministik, tetapi tetap tergantung kualitas sensor.
     rule_engine_score = 0.9 * sensor_quality
     overall = (sensor_quality * 0.35) + (rule_engine_score * 0.25) + (rag_score * 0.25) + (llm_score * 0.15)
-    validation_status = rag_request.get("data_quality", {}).get("validation_status") or {}
-    validation_code = validation_status.get("status")
-    if validation_code != "validated":
-        # RAG/LLM boleh sangat relevan, tetapi rekomendasi lapang tetap tidak boleh
-        # overconfident tanpa bukti kalibrasi sensor dan uji tanah/lab.
-        cap = 0.85 if validation_code == "partially_validated" else 0.78
-        overall = min(overall, cap)
-        sensor_quality = min(sensor_quality, cap)
-        rule_engine_score = min(rule_engine_score, cap)
 
     return {
         "sensor_quality": round(sensor_quality, 2),
         "rule_engine": round(rule_engine_score, 2),
         "rag_retrieval": round(max(0.0, min(rag_score, 1.0)), 2),
         "llm_response": round(max(0.0, min(llm_score, 1.0)), 2),
+        "retrieval_base_score": round(max(0.0, top_score), 4),
+        "validation_factor": round(validation_factor, 2),
         "overall": round(max(0.0, min(overall, 1.0)), 2),
     }
 
@@ -3123,11 +3550,17 @@ def build_soil_health_score(rule_analysis: Dict[str, Any]) -> int:
     if not parameter_analysis:
         return 0
 
-    penalties = {
-        "low": 2,
-        "medium": 8,
-        "high": 16,
-        "critical": 24,
+    priority_penalties = {
+        "low": 0,
+        "medium": 5,
+        "high": 10,
+        "critical": 18,
+    }
+    severity_penalties = {
+        0: 0,
+        1: 3,
+        2: 9,
+        3: 16,
     }
     score = 100
     for item in parameter_analysis.values():
@@ -3135,18 +3568,19 @@ def build_soil_health_score(rule_analysis: Dict[str, Any]) -> int:
             continue
         priority = str(item.get("priority") or "low").strip().lower()
         status = str(item.get("status") or "").strip().lower()
-        score -= penalties.get(priority, 4)
-        if status in {"sangat_tinggi", "sangat_asam", "basa_kuat", "perlu_validasi"}:
-            score -= 8
-        elif status in {"tinggi", "rendah", "asam"}:
-            score -= 4
+        score -= max(
+            priority_penalties.get(priority, 5),
+            severity_penalties.get(_agronomic_severity(status), 5),
+        )
+        if item.get("borderline"):
+            score -= 2
 
     risk = rule_analysis.get("risk_assessment") or {}
     risk_level = str(risk.get("risk_level") or "").strip().lower()
     if risk_level == "high":
-        score -= 15
+        score -= 10
     elif risk_level == "medium":
-        score -= 8
+        score -= 5
 
     return int(max(0, min(100, round(score))))
 
@@ -3243,9 +3677,11 @@ def build_response(
     status = "success" if rule_engine_ok and agronomy_ok else "partial_success"
 
     human_answer = build_rule_based_human_answer(rag_request, rule_analysis)
-    human_answer = sanitize_humidity_wording(human_answer, rag_request)
+    human_answer = _limit_rag_text(sanitize_humidity_wording(human_answer, rag_request))
     reference_based_notes: list[str] = []
     recommendation_notes: list[str] = []
+    grounding_source_ids: list[str] = []
+    document_gap = ""
 
     llm_payload = sanitize_llm_payload_for_humidity(llm_payload, rag_request)
 
@@ -3257,14 +3693,38 @@ def build_response(
                 human_answer = llm_text.strip()
             notes = rag_answer_obj.get("reference_based_notes")
             if isinstance(notes, list):
-                reference_based_notes = [str(x) for x in notes if str(x).strip()]
+                reference_based_notes = [str(x) for x in notes if str(x).strip()][:_notes_max_items()]
+            grounding_source_ids = _unique_preserve(
+                _list_of_strings(rag_answer_obj.get("grounding_source_ids"))
+            )
+            document_gap = str(rag_answer_obj.get("document_gap") or "").strip()
 
         notes = llm_payload.get("recommendation_notes")
         if isinstance(notes, list):
-            recommendation_notes = [str(x) for x in notes if str(x).strip()]
+            recommendation_notes = [str(x) for x in notes if str(x).strip()][:_notes_max_items()]
+
+    human_answer = _limit_rag_text(human_answer)
+    cited_source_ids = set(grounding_source_ids)
+    source_evidence: list[Dict[str, Any]] = []
+    for source in sources:
+        raw_source_id = source.get("source_id")
+        source_id = str(raw_source_id or "").strip()
+        if source_id and not source_id.upper().startswith("S"):
+            source_id = f"S{source_id}"
+        if source_id not in cited_source_ids:
+            continue
+        source_evidence.append({
+            "source_id": source_id,
+            "document": source.get("document"),
+            "page_start": source.get("page_start"),
+            "page_end": source.get("page_end"),
+            "chunk_id": source.get("chunk_id"),
+            "score": source.get("score"),
+            "excerpt": source.get("excerpt"),
+        })
 
     ui_status = build_ui_status(rule_analysis)
-    answer_mode = "rag_llm_strict" if bool(_setting_value("rag_require_llm_success", True)) else _response_output_mode()
+    answer_mode = "rag_llm_strict" if bool(_setting_value("rag_require_llm_success", False)) else _response_output_mode()
     technical_analysis = build_technical_analysis(rag_request, rule_analysis, sources)
     confidence = confidence or {}
     soil_health_score = build_soil_health_score(rule_analysis)
@@ -3296,6 +3756,11 @@ def build_response(
             "human_readable_answer": human_answer,
             "reference_based_notes": reference_based_notes,
             "recommendation_notes": recommendation_notes,
+            "grounding_source_ids": grounding_source_ids,
+            # Bagian pertanyaan/isu yang tidak dibahas dokumen RAG (transparansi korpus).
+            "document_gap": document_gap,
+            "rag_grounded": bool(source_evidence),
+            "source_evidence": source_evidence,
         },
         "sources": sources,
         "retrieval": retrieval_info or {},
@@ -3419,6 +3884,11 @@ def build_kodular_response(full: Dict[str, Any]) -> Dict[str, Any]:
         analysis[f"{key}_priority"] = item.get("priority")
         analysis[f"{key}_interpretation"] = item.get("interpretation")
         analysis[f"{key}_recommendation"] = item.get("recommendation")
+        analysis[f"{key}_classification_basis"] = item.get("classification_basis")
+        analysis[f"{key}_borderline"] = item.get("borderline")
+        analysis[f"{key}_borderline_between"] = item.get("borderline_between")
+        analysis[f"{key}_boundary_value"] = item.get("boundary_value")
+        analysis[f"{key}_threshold_tolerance_percent"] = item.get("threshold_tolerance_percent")
 
     action_lines: list[str] = []
     for item in recommendation.get("actions") or []:
@@ -3462,6 +3932,20 @@ def build_kodular_response(full: Dict[str, Any]) -> Dict[str, Any]:
                     source_docs.append(document)
             else:
                 source_docs.append(str(item))
+
+    evidence_lines: list[str] = []
+    for item in rag.get("source_evidence") or []:
+        if not isinstance(item, dict):
+            continue
+        page_start = item.get("page_start")
+        page_end = item.get("page_end")
+        page_text = str(page_start or "?")
+        if page_end and page_end != page_start:
+            page_text = f"{page_text}-{page_end}"
+        evidence_lines.append(
+            f"{item.get('source_id')} | {item.get('document')} | halaman {page_text} | "
+            f"chunk {item.get('chunk_id')} | score {item.get('score')} | {item.get('excerpt')}"
+        )
 
     return {
         "meta": {
@@ -3557,11 +4041,16 @@ def build_kodular_response(full: Dict[str, Any]) -> Dict[str, Any]:
             "answer": rag.get("human_readable_answer"),
             "reference_notes_text": _join_text(rag.get("reference_based_notes")),
             "recommendation_notes_text": _join_text(rag.get("recommendation_notes")),
+            "grounding_source_ids_text": _join_text(rag.get("grounding_source_ids"), sep=" | "),
+            "document_gap": rag.get("document_gap") or "",
+            "rag_grounded": rag.get("rag_grounded"),
         },
 
         "source": {
             "documents_text": _join_text(_unique_preserve(source_docs), sep=" | "),
+            "evidence_text": _join_text(evidence_lines),
             "top_score": retrieval.get("top_score"),
+            "base_top_score": retrieval.get("base_top_score"),
             "min_score": retrieval.get("min_score"),
             "rag_relevance_ok": retrieval.get("rag_relevance_ok"),
             "warning": retrieval.get("warning"),
@@ -3574,6 +4063,8 @@ def build_kodular_response(full: Dict[str, Any]) -> Dict[str, Any]:
             "rule_engine": confidence.get("rule_engine"),
             "rag_retrieval": confidence.get("rag_retrieval"),
             "llm_response": confidence.get("llm_response"),
+            "retrieval_base_score": confidence.get("retrieval_base_score"),
+            "validation_factor": confidence.get("validation_factor"),
             "overall": confidence.get("overall"),
             "confidence_score": scores.get("confidence_score"),
             "soil_health_score": scores.get("soil_health_score"),
@@ -3949,37 +4440,214 @@ def _chat_ignored_response(
         "safe_actions": [],
         "data_needed": [],
         "warning": warning,
+        "document_gap": "",
         "ignore_reason": reason,
         "source_documents": source_documents or [],
         "retrieval": retrieval_info or {},
     }
 
 
+CHAT_DOCUMENT_LOOKUP_PHRASES = {
+    "angka pasti",
+    "berapa angka",
+    "berapa persen",
+    "berapa rentang",
+    "database",
+    "dokumen",
+    "berdasarkan sumber",
+    "menurut sumber",
+    "nilai ideal",
+    "nilai optimal",
+    "rentang ideal",
+    "rentang optimal",
+}
+
+
+def _normalized_chat_text(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = re.sub(r"[^a-z0-9%+\-_. ]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _chat_question_mode(question: str) -> str:
+    normalized = _normalized_chat_text(question)
+    if any(phrase in normalized for phrase in CHAT_DOCUMENT_LOOKUP_PHRASES):
+        return "document_lookup"
+    if any(term in normalized for term in ["ideal", "optimal", "rentang", "standar", "batas"]):
+        return "document_lookup"
+    if any(term in normalized for term in ["kondisi", "status", "hasil sensor", "tanah saya"]):
+        return "sensor_status"
+    if any(term in normalized for term in ["saran", "rekomendasi", "tindakan", "harus dilakukan", "solusi"]):
+        return "safe_action"
+    return "explanation"
+
+
+def _chat_question_references_current_sensor(question: str) -> bool:
+    normalized = _normalized_chat_text(question)
+    return any(
+        phrase in normalized
+        for phrase in ["sensor", "saat ini", "sekarang", "kali ini", "tanah saya", "lahan saya", "hasil saya"]
+    )
+
+
+def _chat_uses_sensor_context(question: str, question_mode: str) -> bool:
+    """Data sensor hanya relevan bila pertanyaan menyangkut kondisi lahan saat ini atau saran tindakan.
+
+    Dipakai bersama oleh query retrieval, prompt, dan pemeriksaan angka agar
+    konsisten. Mengirim data sensor untuk pertanyaan umum membuat model menyelipkan
+    kalimat "kondisi tanah Anda baik" yang tidak ditanyakan.
+    """
+    return question_mode in {"sensor_status", "safe_action"} or _chat_question_references_current_sensor(question)
+
+
+def _chat_retrieval_topics(question: str) -> list[str]:
+    normalized = _normalized_chat_text(question)
+    topics = ["budidaya", "uji tanah"]
+    topic_terms = {
+        "humidity": ["kelembapan tanah", "kadar air tanah", "irigasi", "pengairan", "kapasitas lapang"],
+        "kelembapan": ["kelembapan tanah", "kadar air tanah", "irigasi", "pengairan", "kapasitas lapang"],
+        "air": ["kelembapan tanah", "kadar air tanah", "irigasi", "pengairan"],
+        "ph": ["pH", "kemasaman tanah"],
+        "ec": ["EC", "salinitas", "drainase"],
+        "nitrogen": ["nitrogen", "N", "urea", "pemupukan"],
+        "fosfor": ["fosfor", "P", "SP-36", "TSP", "pemupukan"],
+        "kalium": ["kalium", "K", "KCl", "pemupukan"],
+        "pupuk": ["pemupukan", "NPK", "hara"],
+    }
+    for term, additions in topic_terms.items():
+        if term in normalized:
+            topics.extend(additions)
+    return _unique_preserve(topics)
+
+
+def _build_chat_retrieval_query(
+    question: str,
+    latest_result: Dict[str, Any],
+    question_mode: str,
+) -> str:
+    context = latest_result.get("context") or {}
+    crop = str(context.get("crop") or "").strip()
+
+    if question_mode == "document_lookup":
+        normalized = _normalized_chat_text(question)
+        if "kelembapan" in normalized or "humidity" in normalized or "kadar air" in normalized:
+            return re.sub(
+                r"\s+",
+                " ",
+                f"{crop} kriteria kesesuaian lahan ketersediaan air kelembaban persen kelas S1 S2 S3",
+            ).strip()
+        if re.search(r"(?<!\w)ph(?!\w)", normalized):
+            return re.sub(r"\s+", " ", f"{crop} kriteria kesesuaian lahan pH rentang kelas S1 S2 S3").strip()
+        if any(term in normalized for term in ["nitrogen", "fosfor", "kalium", "npk", "pupuk", "dosis"]):
+            return re.sub(r"\s+", " ", f"{question} {crop} rekomendasi pemupukan hara dosis fase tanaman").strip()
+        parts = [question, crop, "pedoman teknis manual"]
+    else:
+        parts = [question, crop]
+        # Ringkasan sensor hanya relevan untuk pertanyaan tentang kondisi lahan saat
+        # ini atau permintaan saran. Untuk pertanyaan umum (hama, panen, alat) teks
+        # ini menenggelamkan kata kunci: Hit@5 turun 0,90 -> 0,85 pada eval padi.
+        if _chat_uses_sensor_context(question, question_mode):
+            parts.extend([
+                str((latest_result.get("status") or {}).get("main_issue") or ""),
+                str((latest_result.get("npk") or {}).get("summary") or ""),
+            ])
+
+    return re.sub(r"\s+", " ", " ".join(part for part in parts if str(part).strip())).strip()
+
+
+def _chat_source_evidence(retrieved: list[Any]) -> list[Dict[str, Any]]:
+    evidence: list[Dict[str, Any]] = []
+    for index, item in enumerate(retrieved, start=1):
+        data = _item_to_dict(item)
+        metadata = _get_metadata(item)
+        raw_text = str(data.get("text") or data.get("content") or "")
+        raw_text = re.sub(r"(?im)^(Dokumen|Sumber|Halaman|Bagian):[^\n]*\n?", "", raw_text)
+        raw_text = re.sub(r"\s+", " ", raw_text).strip()
+        evidence.append({
+            "source_id": f"S{index}",
+            "document": data.get("source") or data.get("document") or "",
+            "document_title": metadata.get("document_title") or data.get("source") or "",
+            "chunk_id": data.get("chunk_id") or data.get("id"),
+            "page_start": data.get("page_start"),
+            "page_end": data.get("page_end"),
+            "score": round(_get_score(item), 4),
+            "excerpt": raw_text[:420],
+        })
+    return evidence
+
+
+def _limit_chat_answer(text: Any, max_chars: int | None = None, max_sentences: int | None = None) -> str:
+    max_chars = int(max_chars or _setting_value("chat_answer_max_chars", 1000))
+    max_sentences = int(max_sentences or _setting_value("chat_answer_max_sentences", 6))
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not normalized:
+        return ""
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", normalized) if part.strip()]
+    limited = " ".join(sentences[:max_sentences]) if sentences else normalized
+    if len(limited) <= max_chars:
+        return limited
+    clipped = limited[: max_chars + 1].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return clipped + "."
+
+
+def _chat_unsupported_numeric_claims(answer: str, grounding_text: str) -> list[str]:
+    """Return numeric claims from an answer that do not occur in its evidence."""
+    def tokens(value: str) -> set[str]:
+        output: set[str] = set()
+        for raw in re.findall(r"(?<!\w)\d+(?:[.,]\d+)?", str(value or "")):
+            normalized = raw.replace(",", ".").lstrip("0") or "0"
+            if normalized.startswith("."):
+                normalized = "0" + normalized
+            output.add(normalized.rstrip("0").rstrip(".") if "." in normalized else normalized)
+        return output
+
+    return sorted(tokens(answer) - tokens(grounding_text))
+
+
 def build_chat_system_prompt() -> str:
     return """
 Anda adalah chatbot agronomi terbatas untuk aplikasi sensor tanah.
-Jawab berdasarkan dokumen RAG yang diberikan, data sensor terakhir, rule engine, dan konteks petani.
+Jawab berdasarkan potongan dokumen RAG yang diberikan, data sensor terakhir, rule engine, dan konteks petani.
 Gunakan bahasa Indonesia yang natural, ramah, dan mudah dipahami petani.
-Jawaban utama harus singkat: 2-4 kalimat pendek.
+Jawab seperti penyuluh pertanian yang menjelaskan kepada petani: hangat, runtut, tidak kaku, dan tidak berupa template.
+Mulailah dari kata-kata atau kondisi yang disebut penanya (mis. "daun kuning"), lalu jelaskan isi dokumen yang relevan.
+Jawaban utama 3-6 kalimat utuh: inti jawaban, penjelasan/alasan menurut dokumen, syarat atau batasan yang disebut dokumen (mis. target hasil, fase, kapan tidak perlu tindakan), lalu tindakan praktis.
+Hindari membuka setiap jawaban dengan frasa yang sama seperti "Berdasarkan dokumen".
+Jangan menambahkan kalimat tentang kondisi sensor/tanah pengguna bila pertanyaan tidak menanyakannya.
+Jangan menambahkan saran umum yang tidak tertulis di dokumen (mis. "pastikan air bersih"); lebih baik sebutkan di document_gap bahwa dokumen tidak membahasnya.
+Semua fakta, angka, dosis, dan saran wajib berasal dari rag_context; jangan memakai pengetahuan umum di luar dokumen walaupun Anda mengetahuinya.
+Jika dokumen hanya menjawab sebagian pertanyaan, jawab bagian yang didukung dokumen lalu jelaskan secara spesifik bagian yang tidak dibahas dokumen di field document_gap (contoh: "Dokumen tidak menyebut dosis untuk lahan pasang surut").
+Jika dokumen sama sekali tidak membahas pertanyaan, katakan dengan jujur bahwa informasinya belum tersedia di dokumen (mode needs_more_data) dan isi document_gap dengan topik yang belum tersedia.
 Anda boleh:
 - menjelaskan arti data sensor;
 - memberi diagnosis awal;
 - memberi tindakan awal aman;
 - memberi saran pupuk bersyarat jika data cukup dan tetap berbasis dokumen.
 Anda tidak boleh:
-- memberi dosis final pasti tanpa data lengkap dan validasi lapang/uji tanah;
+- mengklaim angka, rentang, dosis, atau fakta dokumen yang tidak tertulis pada rag_context;
+- memakai nama file sebagai bukti bila isi chunk tidak mendukung jawaban;
+- menyamakan istilah kelembapan pada dokumen dengan skala soil-moisture sensor jika dokumen tidak mendefinisikan metrik dan satuannya secara sama;
+- membahas parameter sensor lain yang tidak ditanyakan, kecuali sangat penting untuk keselamatan tindakan;
+- mengulang isi answer di safe_actions, data_needed, dan warning;
+- mengarang, menghitung, atau menginterpolasi dosis yang tidak tertulis di rag_context;
 - menyarankan tambahan pupuk untuk unsur yang statusnya tinggi/sangat_tinggi;
 - menjawab topik di luar pertanian, sensor tanah, atau dokumen.
-Jika data kurang, sebutkan data tambahan yang diperlukan.
-Isi safe_actions maksimal 3 item pendek.
-Isi data_needed hanya data yang benar-benar diperlukan.
+Untuk pertanyaan gejala/diagnosis, sebut penyebab hanya jika gejala yang ditanyakan dijelaskan di rag_context untuk penyebab tersebut; jangan menyimpulkan penyebab dari kemiripan kata atau dari data sensor. Jika tidak ada yang cocok, katakan dokumen tidak menjelaskan gejala itu (mode needs_more_data).
+Periksa SEMUA sumber S1..Sn sebelum menyatakan informasi tidak ditemukan.
+Untuk pertanyaan angka/rentang/standar, gunakan hanya nilai yang eksplisit di rag_context. Jika tidak ada, katakan dokumen yang ditemukan belum menyebut angka tersebut dan jangan menebak.
+Isi grounding_source_ids hanya dengan ID sumber seperti S1 yang benar-benar mendukung answer.
+Isi safe_actions maksimal 3 item dan kosongkan bila pengguna hanya meminta fakta.
+Isi data_needed maksimal 2 item dan kosongkan bila jawaban tidak terhalang oleh data tambahan.
+Isi warning hanya jika ada risiko penting; selain itu gunakan string kosong.
 Balas hanya JSON valid tanpa markdown dengan struktur:
 {
   "answer": "...",
   "mode": "explanation|initial_diagnosis|safe_action|conditional_estimate|needs_more_data|out_of_scope",
   "safe_actions": ["..."],
   "data_needed": ["..."],
-  "warning": "..."
+  "warning": "...",
+  "grounding_source_ids": ["S1"],
+  "document_gap": "bagian pertanyaan yang tidak dibahas dokumen; string kosong bila dokumen lengkap"
 }
 """.strip()
 
@@ -3990,33 +4658,49 @@ def build_chat_prompt(
     latest_result: Dict[str, Any],
     retrieved_context: str,
     extra_context: Dict[str, Any],
+    question_mode: str = "explanation",
+    source_catalog: list[Dict[str, Any]] | None = None,
 ) -> str:
-    compact_latest = {
-        "meta": latest_result.get("meta"),
-        "sensor": latest_result.get("sensor"),
-        "context": latest_result.get("context"),
-        "data_quality": latest_result.get("data_quality"),
-        "status": latest_result.get("status"),
-        "analysis": latest_result.get("analysis"),
-        "npk": latest_result.get("npk"),
-        "recommendation": latest_result.get("recommendation"),
-        "risk": latest_result.get("risk"),
-        "agronomy": latest_result.get("agronomy"),
-        "confidence": latest_result.get("confidence"),
-    }
+    include_sensor = _chat_uses_sensor_context(question, question_mode)
+    if include_sensor:
+        compact_latest = {
+            "meta": latest_result.get("meta"),
+            "sensor": latest_result.get("sensor"),
+            "context": latest_result.get("context"),
+            "data_quality": latest_result.get("data_quality"),
+            "status": latest_result.get("status"),
+            "analysis": latest_result.get("analysis"),
+            "npk": latest_result.get("npk"),
+            "recommendation": latest_result.get("recommendation"),
+            "risk": latest_result.get("risk"),
+        }
+    else:
+        compact_latest = {
+            "context": latest_result.get("context"),
+            "note": "Data sensor sengaja tidak disertakan karena pertanyaan tidak menanyakan kondisi lahan saat ini. Jangan membahas kondisi sensor/tanah pengguna.",
+        }
     payload = {
         "device_id": device_id,
         "question": question,
+        "question_mode": question_mode,
         "extra_context_from_farmer": extra_context,
         "latest_sensor_result": compact_latest,
         "rag_context": retrieved_context,
+        "source_catalog": source_catalog or [],
         "rules": [
             "Jangan mengubah angka sensor.",
-            "Utamakan rag_context/dokumen RAG bila relevan.",
+            "Setiap fakta dari dokumen harus didukung oleh source_id pada rag_context.",
+            "Jawab pertanyaan pengguna secara langsung; jangan membawa isu sensor lain yang tidak ditanyakan.",
+            "Untuk document_lookup, jangan gunakan pengetahuan umum model di luar rag_context dan jangan menebak angka.",
+            "Bedakan kriteria kelembapan/ketersediaan air pada dokumen dari pembacaan soil-moisture sensor jika definisi metriknya tidak eksplisit sama.",
             "Jika P/K/N tinggi atau sangat_tinggi, jangan menyarankan tambahan pupuk unsur tersebut.",
-            "Boleh menghitung estimasi hanya jika pertanyaan memberi luas lahan dan dokumen/konteks menyediakan dasar kg/ha.",
-            "Jika dasar dosis tidak tersedia, jelaskan arah tindakan dan data yang diperlukan.",
-            "Selalu sebutkan bahwa dosis final perlu disesuaikan kondisi lapang/penyuluh/uji tanah.",
+            "Jika rag_context memuat acuan dosis (kg/ha) yang relevan, jabarkan lengkap dengan syaratnya (status hara, fase, target hasil) dan sebut sebagai dosis acuan dokumen.",
+            "Konversi ke luas petak hanya boleh bila penanya memberi luas lahan dan dokumen menyediakan dasar kg/ha.",
+            "Jelaskan bahwa status hara dari sensor berbeda metode dengan status uji tanah pada tabel dokumen, sehingga dosis dokumen adalah acuan pendekatan.",
+            "Jika dokumen tidak memuat dosis yang relevan, tulis di document_gap dan jangan menebak.",
+            "Bila tabel dosis dokumen memakai kategori atau satuan yang berbeda dari sensor (mis. status uji tanah mg/100 g ekstrak HCl 25%), jabarkan baris-baris tabel yang relevan apa adanya dan jangan memilihkan satu baris berdasarkan angka sensor.",
+            "Jangan menambahkan catatan dosis final bila pertanyaan tidak membahas dosis atau pemupukan.",
+            "Bila rag_context tidak cukup untuk sebagian pertanyaan, sebutkan kekurangannya di document_gap; jangan mengisinya dengan pengetahuan umum.",
         ],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -4024,9 +4708,24 @@ def build_chat_prompt(
 
 def _fallback_chat_answer(question: str, latest_result: Dict[str, Any], extra_context: Dict[str, Any] | None = None) -> Dict[str, Any]:
     extra_context = extra_context or {}
+    question_mode = _chat_question_mode(question)
     recommendation = latest_result.get("recommendation") or {}
     status = latest_result.get("status") or {}
     npk = latest_result.get("npk") or {}
+
+    sensor_question = question_mode == "sensor_status" or _chat_question_references_current_sensor(question)
+    if question_mode == "document_lookup" or not sensor_question:
+        # Ringkasan status sensor bukan jawaban untuk pertanyaan hama/panen/alat;
+        # sebelumnya fallback ini membalas "kondisi lahan Baik" untuk semua topik.
+        return {
+            "answer": "Jawaban berbasis dokumen belum dapat diverifikasi untuk pertanyaan ini. Coba ulangi dengan kata lain atau tanyakan kepada penyuluh setempat.",
+            "mode": "needs_more_data",
+            "safe_actions": [],
+            "data_needed": [],
+            "warning": "Sistem tidak menebak fakta atau angka yang belum berhasil diverifikasi dari dokumen.",
+            "grounding_source_ids": [],
+        }
+
     status_text = status.get("status_label") or status.get("ui_status") or "perlu dicek"
     main_text = (
         recommendation.get("farmer_summary")
@@ -4044,37 +4743,66 @@ def _fallback_chat_answer(question: str, latest_result: Dict[str, Any], extra_co
         )
     answer = " ".join(part for part in answer_parts if part).strip()
     data_needed = []
-    if not (extra_context.get("area_ha") or extra_context.get("area_m2")):
-        data_needed.append("luas lahan")
-    for key, label in [
-        ("umur_tanaman_hst", "umur tanaman/HST"),
-        ("riwayat_pemupukan", "riwayat pemupukan"),
-        ("visual_condition", "kondisi visual tanaman"),
-    ]:
-        if not extra_context.get(key):
-            data_needed.append(label)
+    if any(term in question.lower() for term in ["dosis", "kg", "hektar", "ha", "luas"]):
+        if not (extra_context.get("area_ha") or extra_context.get("area_m2")):
+            data_needed.append("luas lahan")
+        if not (extra_context.get("umur_tanaman_hst") or extra_context.get("plant_age_days")):
+            data_needed.append("umur tanaman/HST")
     return {
-        "answer": answer or "Data sensor terakhir tersedia, tetapi jawaban detail belum bisa dibuat.",
+        "answer": _limit_chat_answer(answer or "Data sensor terakhir tersedia, tetapi jawaban detail belum bisa dibuat.", max_sentences=2),
         "mode": "safe_action",
-        "safe_actions": _list_of_strings(str(recommendation.get("simple_actions_text") or "").splitlines())[:3],
-        "data_needed": data_needed[:3],
-        "warning": "Jawaban ini fallback rule engine. Dosis final perlu validasi lapang/uji tanah.",
+        "safe_actions": _list_of_strings(str(recommendation.get("simple_actions_text") or "").splitlines())[:2],
+        "data_needed": data_needed[:2],
+        "warning": "Jawaban memakai rule engine karena model RAG tidak tersedia.",
+        "grounding_source_ids": [],
     }
 
 
-def validate_chat_payload(obj: Dict[str, Any]) -> Dict[str, Any]:
-    answer = str(obj.get("answer") or "").strip()
+# Jawaban "tidak ditemukan di dokumen" dari LLM adalah hasil yang benar untuk
+# pertanyaan di luar korpus. Sebelumnya ditolak karena tanpa sumber dan diganti
+# fallback status sensor ("kondisi lahan Baik") yang tidak menjawab pertanyaan.
+CHAT_REFUSAL_PATTERN = re.compile(
+    r"tidak (secara \w+ |\w+kan )?(ditemukan|tersedia|terdapat|ada informasi|ada data|menyebut\w*|memuat|membahas"
+    r"|mencantumkan|menjelaskan|berisi|mengandung|memberikan informasi)"
+    r"|belum (ditemukan|menyebut\w*|tersedia|ada|menjelaskan)|di luar (cakupan|dokumen)",
+    re.IGNORECASE,
+)
+
+
+def validate_chat_payload(
+    obj: Dict[str, Any],
+    *,
+    allowed_source_ids: Iterable[str] | None = None,
+    require_grounding: bool = False,
+) -> Dict[str, Any]:
+    answer = _limit_chat_answer(obj.get("answer"))
     if not answer:
         raise ValueError("Field answer kosong.")
     mode = str(obj.get("mode") or "safe_action").strip()
     if mode not in {"explanation", "initial_diagnosis", "safe_action", "conditional_estimate", "needs_more_data", "out_of_scope"}:
         mode = "safe_action"
+    allowed_ids = {str(item).strip() for item in (allowed_source_ids or []) if str(item).strip()}
+    grounding_source_ids = _unique_preserve(_list_of_strings(obj.get("grounding_source_ids")))
+    if allowed_ids:
+        grounding_source_ids = [item for item in grounding_source_ids if item in allowed_ids]
+    honest_refusal = (
+        not grounding_source_ids
+        and mode in {"needs_more_data", "out_of_scope"}
+        and bool(CHAT_REFUSAL_PATTERN.search(answer))
+    )
+    if require_grounding and not grounding_source_ids and not honest_refusal:
+        raise ValueError("Jawaban LLM tidak menyertakan grounding_source_ids yang valid.")
+
     return {
         "answer": answer,
         "mode": mode,
-        "safe_actions": _list_of_strings(obj.get("safe_actions"))[:3],
-        "data_needed": _list_of_strings(obj.get("data_needed"))[:3],
-        "warning": str(obj.get("warning") or "Rekomendasi ini adalah panduan awal, bukan dosis final.").strip(),
+        # Penolakan jujur tidak mengklaim isi dokumen, jadi tidak butuh sumber;
+        # tindakan/data tambahan dikosongkan agar tidak ada saran tanpa dasar.
+        "safe_actions": [] if honest_refusal else _list_of_strings(obj.get("safe_actions"))[:3],
+        "data_needed": _list_of_strings(obj.get("data_needed"))[:2],
+        "warning": _limit_chat_answer(obj.get("warning"), max_chars=220, max_sentences=2),
+        "grounding_source_ids": grounding_source_ids,
+        "document_gap": _limit_chat_answer(obj.get("document_gap"), max_chars=400, max_sentences=3),
     }
 
 
@@ -4131,6 +4859,7 @@ async def process_chat_question(device_id: str, topic: str, payload: Dict[str, A
             warning="Di luar cakupan chatbot pertanian.",
         )
 
+    question_mode = _chat_question_mode(question)
     latest_result = load_latest_device_result(device_id)
     if not latest_result:
         update_pipeline_status(
@@ -4205,21 +4934,17 @@ async def process_chat_question(device_id: str, topic: str, payload: Dict[str, A
         }
 
     service = await get_rag_service()
-    retrieved = []
+    retrieved: list[Any] = []
+    relevant_retrieved: list[Any] = []
     selected_context = ""
+    source_evidence: list[Dict[str, Any]] = []
     retrieval_info: Dict[str, Any] = {}
     try:
         crop = ((latest_result.get("context") or {}).get("crop") or "").lower().replace(" ", "_")
-        query = " ".join(
-            [
-                question,
-                str((latest_result.get("status") or {}).get("main_issue") or ""),
-                str((latest_result.get("npk") or {}).get("summary") or ""),
-            ]
-        )
+        query = _build_chat_retrieval_query(question, latest_result, question_mode)
         filters = {
             "crop": crop,
-            "topics": ["budidaya", "pemupukan", "NPK", "pH", "EC", "kelembapan tanah", "uji tanah"],
+            "topics": _chat_retrieval_topics(question),
             "preferred_doc_types": ["sop_manual", "petunjuk_teknis", "manual_book", "ebook_manual_resmi"],
         }
         if service.retriever is None:
@@ -4241,12 +4966,24 @@ async def process_chat_question(device_id: str, topic: str, payload: Dict[str, A
                 mode="needs_more_data",
             )
 
-        retrieved = service.retriever.search(query, top_k=4, filters=filters)
-        top_score = _computed_rerank_score(retrieved[0], filters) if retrieved else None
-        min_score = float(_setting_value("min_score", 0.0))
-        rag_relevance_ok = bool(retrieved and top_score is not None and top_score >= min_score)
+        chat_top_k = int(_setting_value("chat_top_k", 6))
+        retrieved = _search_retriever_once(
+            service.retriever,
+            query,
+            top_k=chat_top_k,
+            metadata_filters=filters,
+        )
+        base_top_score = _top_base_score(retrieved)
+        rerank_top_score = _computed_rerank_score(retrieved[0], filters) if retrieved else None
+        min_score = float(_setting_value("chat_min_score", _setting_value("min_score", 0.0)))
+        relevant_retrieved = [item for item in retrieved if _get_score(item) >= min_score]
+        rag_relevance_ok = bool(relevant_retrieved and base_top_score is not None and base_top_score >= min_score)
         retrieval_info = {
-            "top_score": top_score,
+            "query": query,
+            "question_mode": question_mode,
+            "top_score": base_top_score,
+            "base_top_score": base_top_score,
+            "rerank_top_score": rerank_top_score,
             "min_score": min_score,
             "rag_relevance_ok": rag_relevance_ok,
             "filters": filters,
@@ -4267,11 +5004,12 @@ async def process_chat_question(device_id: str, topic: str, payload: Dict[str, A
                 question=question,
                 reason="no_relevant_document",
                 answer="Pertanyaan pertanian ini belum ditemukan cukup kuat di dokumen RAG, jadi chatbot tidak membuat jawaban generatif.",
-                warning=f"Relevansi dokumen rendah. top_score={top_score}, min_score={min_score}.",
+                warning=f"Relevansi dokumen rendah. base_top_score={base_top_score}, min_score={min_score}.",
                 mode="needs_more_data",
                 retrieval_info=retrieval_info,
             )
-        selected_context = service._format_context(retrieved)
+        source_evidence = _chat_source_evidence(relevant_retrieved)
+        selected_context = service._format_context(relevant_retrieved)
     except Exception as exc:
         logger.warning("Chat retrieval failed device_id=%s err=%s", device_id, exc)
         update_pipeline_status(
@@ -4294,10 +5032,7 @@ async def process_chat_question(device_id: str, topic: str, payload: Dict[str, A
     extra_context = _chat_extra_context(payload)
     llm_payload: Dict[str, Any] | None = None
     model_warning = None
-    source_docs = []
-    for item in retrieved:
-        data = _item_to_dict(item)
-        source_docs.append(str(data.get("source") or ""))
+    llm_fallback_used = False
 
     cache_key = _chat_cache_key(device_id, latest_result, question)
     cached_response = await _get_cached_chat_answer(cache_key)
@@ -4330,45 +5065,99 @@ async def process_chat_question(device_id: str, topic: str, payload: Dict[str, A
         raw_answer = await asyncio.wait_for(
             asyncio.to_thread(
                 client.generate_answer,
-                question=build_chat_prompt(device_id, question, latest_result, selected_context, extra_context),
+                question=build_chat_prompt(
+                    device_id,
+                    question,
+                    latest_result,
+                    selected_context,
+                    extra_context,
+                    question_mode=question_mode,
+                    source_catalog=source_evidence,
+                ),
                 selected_context=selected_context or "Konteks dokumen RAG tidak tersedia; gunakan data sensor terakhir dan rule engine.",
                 model=settings.openrouter_model,
                 temperature=0.1,
                 system_prompt=build_chat_system_prompt(),
-                max_tokens=700,
-                response_format={"type": "json_object"},
+                max_tokens=int(_setting_value("chat_max_answer_tokens", 350)),
+                # Ikuti OPENROUTER_JSON_MODE seperti jalur telemetry. Memaksa
+                # response_format membuat chat selalu gagal pada model yang tidak
+                # mendukung JSON mode; _extract_json_object tetap mem-parse teks.
+                use_json_mode=True,
             ),
             timeout=int(_setting_value("llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS)),
         )
         extracted = _extract_json_object(raw_answer)
         if not extracted:
             raise ValueError("Model tidak mengembalikan JSON valid.")
-        llm_payload = validate_chat_payload(extracted)
+        llm_payload = validate_chat_payload(
+            extracted,
+            allowed_source_ids=[item["source_id"] for item in source_evidence],
+            require_grounding=True,
+        )
+        # Semua angka di jawaban (bukan hanya pertanyaan angka/standar) harus ada di
+        # dokumen, pertanyaan, atau data sensor bila pertanyaannya tentang lahan saat ini.
+        numeric_grounding_parts = [selected_context, question, json.dumps(extra_context or {}, ensure_ascii=False)]
+        if _chat_uses_sensor_context(question, question_mode):
+            numeric_grounding_parts.append(json.dumps(latest_result.get("sensor") or {}, ensure_ascii=False))
+        unsupported_numbers = _chat_unsupported_numeric_claims(
+            llm_payload["answer"], "\n".join(numeric_grounding_parts)
+        )
+        if unsupported_numbers:
+            raise ValueError(
+                "Jawaban LLM memuat angka yang tidak ditemukan pada chunk RAG: "
+                + ", ".join(unsupported_numbers)
+            )
     except Exception as exc:
         model_warning = str(exc)
         logger.warning("Chat LLM fallback used device_id=%s err=%s", device_id, exc)
         llm_payload = _fallback_chat_answer(question, latest_result, extra_context)
+        llm_fallback_used = True
+
+    cited_source_ids = set(llm_payload.get("grounding_source_ids") or [])
+    cited_evidence = [item for item in source_evidence if item.get("source_id") in cited_source_ids]
+    source_docs = _unique_preserve(
+        [str(item.get("document") or "") for item in cited_evidence if item.get("document")]
+    )
 
     response = {
-        "version": "1.0",
+        "version": "1.1",
         "type": "soil_chat_response",
         "request_id": request_id,
         "device_id": device_id,
         "timestamp": now_wib_iso(),
-        "status": "success",
+        "status": "partial_success" if llm_fallback_used else "success",
         "question": question,
         "answer": llm_payload["answer"],
         "mode": llm_payload["mode"],
+        "question_mode": question_mode,
         "safe_actions": llm_payload["safe_actions"],
         "data_needed": llm_payload["data_needed"],
         "warning": llm_payload["warning"],
-        "based_on": "sensor_terakhir_rule_engine_rag",
+        "document_gap": llm_payload.get("document_gap") or "",
+        "based_on": "sensor_terakhir_rule_engine" if llm_fallback_used else "sensor_terakhir_rule_engine_rag",
+        "rag_grounded": bool(cited_evidence) and not llm_fallback_used,
+        "grounding_source_ids": llm_payload.get("grounding_source_ids") or [],
         "latest_result_timestamp": ((latest_result.get("meta") or {}).get("timestamp")),
-        "source_documents": _unique_preserve([doc for doc in source_docs if doc])[:4],
+        "source_documents": source_docs[:4],
+        "source_evidence": cited_evidence[:4],
+        "source_evidence_text": _join_text(
+            [
+                (
+                    f"{item.get('source_id')} | {item.get('document_title')} | "
+                    f"halaman {item.get('page_start')} | chunk {item.get('chunk_id')} | "
+                    f"score {item.get('score')} | {item.get('excerpt')}"
+                )
+                for item in cited_evidence[:4]
+            ]
+        ),
+        "retrieval": retrieval_info,
         "model_warning": model_warning,
         "cache_used": False,
     }
-    await _set_cached_chat_answer(cache_key, response)
+    if not llm_fallback_used:
+        # Fallback tidak di-cache agar pertanyaan yang sama dicoba ulang ke LLM
+        # setelah layanan pulih, bukan terkunci pada jawaban rule engine.
+        await _set_cached_chat_answer(cache_key, response)
     update_pipeline_status(
         device_id=device_id,
         request_id=request_id,
@@ -4399,10 +5188,11 @@ async def get_rag_service() -> RAGService:
 async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Process one MQTT telemetry payload.
 
-    Mode default versi ini adalah strict RAG+LLM:
-    - result MQTT hanya dikirim bila retrieval RAG relevan dan LLM mengembalikan JSON valid;
-    - bila retrieval/LLM gagal, fungsi melempar error sehingga worker hanya publish feedback failed;
-    - debounce/cache fallback otomatis dilewati dalam strict mode agar setiap result benar-benar fresh dari RAG+LLM.
+    Mode default mengutamakan result yang tetap tersedia:
+    - telemetry tidak valid diblokir sebelum rule engine/RAG;
+    - retrieval dan LLM tetap dicoba;
+    - bila LLM gagal, rule engine menghasilkan fallback dengan model_warning;
+    - strict RAG+LLM tetap dapat diaktifkan melalui RAG_REQUIRE_LLM_SUCCESS=true.
     """
     logger.info("process_telemetry started device_id=%s topic=%s", device_id, topic)
     update_pipeline_status(
@@ -4455,7 +5245,7 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
     llm_error: Optional[str] = None
     llm_timeout_fallback_used = False
 
-    strict_result_required = bool(_setting_value("rag_require_llm_success", True))
+    strict_result_required = bool(_setting_value("rag_require_llm_success", False))
     require_relevant_sources = bool(_setting_value("rag_require_relevant_sources", True))
     fallback_on_llm_timeout = bool(_setting_value("rag_fallback_on_llm_timeout", True))
 
@@ -4482,12 +5272,20 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
         normalized_sources = _normalize_sources_from_items(retrieved, metadata_filters=metadata_filters)
 
         top_score = _computed_rerank_score(retrieved[0], metadata_filters) if retrieved else None
+        base_top_score = _top_base_score(retrieved)
         min_score = float(_setting_value("min_score", 0.0))
-        rag_relevance_ok = bool(retrieved and top_score is not None and top_score >= min_score)
+        # Relevance gate memakai cosine/base score. Rerank score mengandung bonus
+        # crop/doc-type/authority dan hanya layak dipakai untuk ordering.
+        rag_relevance_ok = bool(
+            retrieved
+            and base_top_score is not None
+            and base_top_score >= min_score
+        )
         logger.info(
-            "RAG retrieval completed device_id=%s results=%s top_score=%s min_score=%s relevant=%s",
+            "RAG retrieval completed device_id=%s results=%s base_top_score=%s rerank_top_score=%s min_score=%s relevant=%s",
             device_id,
             len(retrieved),
+            base_top_score,
             top_score,
             min_score,
             rag_relevance_ok,
@@ -4499,12 +5297,18 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
             status="success" if rag_relevance_ok else "warning",
             message="Retrieval RAG selesai.",
             progress=60,
-            detail={"top_score": top_score, "min_score": min_score, "rag_relevance_ok": rag_relevance_ok},
+            detail={
+                "base_top_score": base_top_score,
+                "rerank_top_score": top_score,
+                "min_score": min_score,
+                "rag_relevance_ok": rag_relevance_ok,
+            },
         )
 
         if not rag_relevance_ok:
             retrieval_warning = (
-                f"Relevansi RAG rendah. top_score={top_score}, min_score={min_score}. "
+                f"Relevansi RAG rendah. base_top_score={base_top_score}, "
+                f"rerank_top_score={top_score}, min_score={min_score}. "
                 "Konteks dokumen tidak cukup kuat untuk dijadikan dasar LLM."
             )
             logger.warning("Low RAG relevance device_id=%s %s", device_id, retrieval_warning)
@@ -4524,10 +5328,11 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
             raise RuntimeError(f"RAG retrieval gagal/tidak layak untuk result: {retrieval_warning}")
         if not rag_relevance_ok:
             top_score = _computed_rerank_score(retrieved[0], metadata_filters) if retrieved else None
+            base_top_score = _top_base_score(retrieved)
             min_score = float(_setting_value("min_score", 0.0))
             raise RuntimeError(
                 "RAG retrieval belum cukup relevan, sehingga result tidak dikirim. "
-                f"top_score={top_score}, min_score={min_score}."
+                f"base_top_score={base_top_score}, rerank_top_score={top_score}, min_score={min_score}."
             )
         if not normalized_sources:
             raise RuntimeError("RAG retrieval tidak menghasilkan sumber dokumen valid, sehingga result tidak dikirim.")
@@ -4573,6 +5378,7 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
                         temperature=RAG_TEMPERATURE,
                         system_prompt=soil_json_system_prompt(),
                         max_tokens=RAG_MAX_ANSWER_TOKENS,
+                        use_json_mode=True,
                     ),
                     timeout=timeout_seconds,
                 )
@@ -4602,7 +5408,24 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
                     if strict_result_required:
                         raise RuntimeError(llm_error)
                 else:
-                    valid_schema, schema_error = validate_llm_payload(extracted)
+                    valid_schema, schema_error = validate_llm_payload(
+                        extracted,
+                        allowed_source_ids=[f"S{index}" for index in range(1, len(retrieved) + 1)],
+                        require_grounding=rag_relevance_ok,
+                    )
+                    unsupported_numbers = (
+                        _telemetry_unsupported_numbers(extracted, selected_context, llm_question)
+                        if valid_schema
+                        else []
+                    )
+                    if valid_schema and unsupported_numbers:
+                        # Angka (mis. dosis) yang tidak ada di dokumen maupun data sensor/rule
+                        # engine dianggap karangan: jawaban LLM tidak dipakai.
+                        valid_schema = False
+                        schema_error = (
+                            "Jawaban LLM memuat angka yang tidak ditemukan pada dokumen atau data sensor: "
+                            + ", ".join(unsupported_numbers)
+                        )
                     if not valid_schema:
                         llm_error = f"JSON LLM tidak sesuai schema: {schema_error}. Result tidak dikirim karena mode strict RAG+LLM aktif."
                         logger.warning("OpenRouter returned invalid schema: %s", schema_error)
@@ -4658,40 +5481,41 @@ async def process_telemetry(device_id: str, topic: str, payload: Dict[str, Any])
     if llm_payload is None:
         if strict_result_required and not llm_timeout_fallback_used:
             raise RuntimeError("LLM belum menghasilkan payload JSON valid, sehingga result tidak dikirim dalam mode strict RAG+LLM.")
-        if not llm_timeout_fallback_used:
-            (
-                normalized_sources,
-                retrieval_queries,
-                metadata_filters,
-                retrieval_warning,
-                cached_payload,
-                cached_raw_answer,
-                cache_used,
-                cache_mode,
-            ) = await apply_cached_rag_bundle(
-                device_id,
-                rule_analysis,
-                rag_request=rag_request,
-                normalized_sources=normalized_sources,
-                retrieval_queries=retrieval_queries,
-                metadata_filters=metadata_filters,
-                retrieval_warning=retrieval_warning,
-                llm_skip_reason=llm_skip_reason or reason,
-            )
-            if cached_payload is not None:
-                llm_payload = cached_payload
-                raw_answer = cached_raw_answer
-                # Cache valid dianggap cukup untuk menghindari partial_success yang tidak perlu
-                # pada kasus debounce. Jika error aktual terjadi saat LLM dipanggil, tetap catat
-                # sebagai warning retrieval/model_usage, bukan error utama UI.
-                if not should_call:
-                    llm_error = None
+        # Timeout juga memakai cache: sebelumnya cabang ini dilewati saat timeout,
+        # sehingga rag_answer kosong tepat ketika cache paling dibutuhkan.
+        (
+            normalized_sources,
+            retrieval_queries,
+            metadata_filters,
+            retrieval_warning,
+            cached_payload,
+            cached_raw_answer,
+            cache_used,
+            cache_mode,
+        ) = await apply_cached_rag_bundle(
+            device_id,
+            rule_analysis,
+            rag_request=rag_request,
+            normalized_sources=normalized_sources,
+            retrieval_queries=retrieval_queries,
+            metadata_filters=metadata_filters,
+            retrieval_warning=retrieval_warning,
+            llm_skip_reason=llm_skip_reason or reason,
+        )
+        if cached_payload is not None:
+            llm_payload = cached_payload
+            raw_answer = cached_raw_answer
+            # Cache valid dianggap cukup untuk menghindari partial_success yang tidak perlu
+            # pada kasus debounce. Jika error aktual terjadi saat LLM dipanggil, tetap catat
+            # sebagai warning retrieval/model_usage, bukan error utama UI.
+            if not should_call:
+                llm_error = None
 
     retrieval_info = {
         "queries": retrieval_queries,
         "metadata_filters": metadata_filters,
         "top_score": _computed_rerank_score(retrieved[0], metadata_filters) if retrieved else None,
-        "base_top_score": _get_score(retrieved[0]) if retrieved else None,
+        "base_top_score": _top_base_score(retrieved),
         "min_score": float(_setting_value("min_score", 0.0)),
         "confidence_reference_score": float(_setting_value("rag_confidence_reference_score", DEFAULT_RAG_CONFIDENCE_REFERENCE_SCORE)),
         "rag_relevance_ok": rag_relevance_ok,

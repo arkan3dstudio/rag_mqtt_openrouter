@@ -258,7 +258,7 @@
       "doc_type": "manual_book",
       "source_type": "ebook_manual_resmi",
       "authority": "A",
-      "topics": ["padi", "budidaya", "pemupukan", "NPK", "pH", "pengairan"],
+      "topics": ["padi", "budidaya", "pemupukan", "NPK", "pH", "pengairan", "kelembapan tanah", "kadar air tanah", "kesesuaian lahan", "pengairan berselang"],
       "document_title": "Manual Budidaya Padi"
     },
     {
@@ -290,10 +290,10 @@
     },
     {
       "file": "data/pdfs/Pdf_padi/Statistik Penelitian dan Pengembangan Pertanian 2021.pdf",
-      "crop": "padi",
-      "doc_type": "ebook_manual_resmi",
-      "source_type": "ebook_manual_resmi",
-      "authority": "A",
+      "crop": "umum",
+      "doc_type": "laporan_statistik",
+      "source_type": "laporan",
+      "authority": "C",
       "topics": ["pertanian", "statistik", "penelitian", "pengembangan"],
       "document_title": "Statistik Penelitian dan Pengembangan Pertanian 2021"
     },

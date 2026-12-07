@@ -1,0 +1,24 @@
+services:
+  rag_mqtt:
+    image: sultani-rag-mqtt:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.mqtt
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      MQTT_BROKER: ${MQTT_BROKER:?Isi alamat broker EMQX di .env}
+    command: ["python", "mqtt_main.py"]
+    volumes:
+      - ./data/pdfs:/app/data/pdfs:ro
+      - ./data/document_manifest.json:/app/data/document_manifest.json:ro
+      - ./storage:/app/storage
+      - ./web_data:/app/web_data
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

@@ -17,7 +17,6 @@ Project modular:
 - `app/openrouter_client.py`: pengganti setup `OpenAI(base_url=...)`
 - `app/rag_service.py`: pengganti `ask_openrouter_rag`
 - `main.py`: pengganti loop interaktif terminal
-- `web_app.py`: versi web Streamlit
 - `build_index.py`: proses rebuild index
 
 Bagian yang dihapus:

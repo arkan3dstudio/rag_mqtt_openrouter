@@ -5,7 +5,30 @@ __pycache__/
 .ipynb_checkpoints/
 storage/index/*.joblib
 storage/markdown/*.md
+data/pdfs/
 .DS_Store
 *.rar
 *.zip
 *.7z
+deploy_artifacts/
+
+# Editor profile (bisa berisi kredensial broker MQTT)
+.vscode/
+
+# Hasil runtime worker (data sensor, GPS, audit)
+web_data/*.json
+web_data/*.jsonl
+web_data/*.jsonl.*
+web_data/*.tmp
+
+# Salinan kode lama
+agronomy_improved_code/
+
+# Hasil evaluasi yang dihasilkan otomatis (bukan test set)
+data/eval/hasil_*.json
+data/eval/laporan_*.md
+data/eval/*_before.json
+data/eval/*_after.json
+data/eval/baseline.json
+data/eval/hybrid*.json
+data/eval/model_compare/
